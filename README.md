@@ -195,6 +195,6 @@ protection is removed.
    It will be compared with `mlx-lm-lora` GRPO on the same data, seed, and time budget.
 3. A rerun of the rollout decision on MoE models before training them.
 
-## License
+## Credits
 
-Apache 2.0. See [LICENSE](LICENSE).
+Created by **Boy Barley** from **Bihaba — Team Pasai Aceh**. Released under the Apache License 2.0.
