@@ -736,6 +736,9 @@ class TestBenchRollout(unittest.TestCase):
             e.probe_cards()
             run = br.engine_backend(e, max_tokens=5, temperature=1.0, cards={"uji": 1.0})
             self.assertEqual(run([[1, 2], [3]], 4, 7), 2 * 4 * 5)
+            # EOS tidak dihitung: prompt diawali 7 → engine palsu memancarkan EOS (999) di token ke-2
+            run_eos = br.engine_backend(e, max_tokens=50, temperature=1.0, cards=None, eos_ids={999})
+            self.assertEqual(run_eos([[7, 1]], 3, 7), 3 * 1)
             seen = []
             orig = e.generate
             e.generate = lambda *a, **k: (seen.append(k["seed"]), orig(*a, **k))[1]

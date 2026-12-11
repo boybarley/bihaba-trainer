@@ -259,13 +259,16 @@ def cmd_bench_rollout(a) -> int:
                                      temperature=a.temp)
     print("mlx:", api)
     with EngineClient.for_model(a.model, cards=[("uji", str(card.path), card.scale)]) as client:
-        eng_run = eb(client, max_tokens=a.max_tokens, temperature=a.temp, cards={"uji": 1.0})
+        eng_run = eb(client, max_tokens=a.max_tokens, temperature=a.temp, cards={"uji": 1.0}, eos_ids=set(tok.eos_ids))
         eng_run(prompts[:1], 1, 0)                                         # pemanasan (bukan diukur)
         mlx_run(prompts[:1], 1, 0)
         res = run_rounds({"engine": eng_run, "mlx_batch": mlx_run}, prompts, a.group, a.rounds, a.seed, a.jeda)
     for n, r in res.items():
         print(f"{n:10s} median {r['median_tok_per_s']:.1f} tok/s (min {r['min']:.1f}, maks {r['max']:.1f}), "
               f"token/ronde {[x['tokens'] for x in r['rounds']]}")
+        if len({x["tokens"] for x in r["rounds"]}) == 1 and a.temp > 0:
+            print(f"  CATATAN {n}: token/ronde identik di semua ronde pada temp {a.temp} — cek apakah sampling "
+                  f"benar-benar aktif (atau model sangat yakin)")
     ratio = res["engine"]["median_tok_per_s"] / max(res["mlx_batch"]["median_tok_per_s"], 1e-9)
     keputusan = ("BANGUN fitur RL engine" if ratio >= 1.6 else
                  "TUNDA: ukur waktu gradien dulu" if ratio >= 1.0 else "ROLLOUT DI MLX, engine untuk eval/sajian")

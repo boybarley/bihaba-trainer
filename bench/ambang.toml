@@ -23,6 +23,15 @@
 # < 1,0×  → rollout di MLX; engine dipakai untuk eval & sajian saja. Jangan bangun fitur RL engine dulu.
 engine_vs_mlx_batch_rasio_bangun = 1.6
 engine_vs_mlx_batch_rasio_tunda = 1.0
+#
+# HASIL 2026-12-11 23:55 (MNN-Pocket-0.3B 4-bit, kartu/adapter json-extract rank 8, 16 prompt × G=8, 64 token,
+# 3 ronde, GPU kosong = sah): engine+kartu 169,5 tok/s (168,7–170,0), mlx batch_generate+adapter 364,2 tok/s
+# (362,8–365,0) → rasio 0,47× → KEPUTUSAN: rollout di MLX, engine untuk eval & sajian.
+# Cacat run pertama (diperbaiki di 0.1.0.dev6, keputusan tidak berubah): mlx berjalan greedy (sampler tidak
+# diteruskan lewat **kwargs) dan engine ikut menghitung EOS (+128 token, menguntungkan engine ±3%).
+# Berlaku untuk model 0,3B. WAJIB diulang sebelum melatih MoE (batching expert di MLX jauh kurang efisien).
+# Temuan sampingan: engine+kartu di base 4-bit ±170 tok/s vs base tanpa kartu ±510 (acuan uji_semua, kondisi
+# berbeda) → jalur kartu terfusi P4 tampaknya hanya untuk base bf16; target optimasi alur kartu.
 
 [grpo]
 # Taruhan utama: rollout di engine bihaba. Eval setara = selisih skor eval ≤ 1 poin.

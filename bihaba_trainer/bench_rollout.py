@@ -35,13 +35,16 @@ def run_rounds(backends: dict[str, Backend], prompts: list, group: int, rounds: 
     return out
 
 
-def engine_backend(client, *, max_tokens: int, temperature: float, cards: dict | None) -> Backend:
+def engine_backend(client, *, max_tokens: int, temperature: float, cards: dict | None,
+                   eos_ids: set[int] = frozenset()) -> Backend:
+    """Token EOS tidak dihitung (mlx-lm juga tidak menghitungnya), agar jumlah token setara."""
     def run(prompts, group, seed):
         n = 0
         for pi, p in enumerate(prompts):
             for g in range(group):
-                n += len(client.generate(p, max_tokens=max_tokens, seed=seed * 100_003 + pi * 1_009 + g,
-                                         temperature=temperature, cards=cards).tokens)
+                toks = client.generate(p, max_tokens=max_tokens, seed=seed * 100_003 + pi * 1_009 + g,
+                                       temperature=temperature, cards=cards).tokens
+                n += sum(1 for t in toks if t not in eos_ids)
         return n
     return run
 
@@ -59,15 +62,21 @@ def mlx_batch_backend(model_dir: str, *, adapter: str | None, max_tokens: int, t
     sig = inspect.signature(batch_generate)
     sampler = make_sampler(temp=temperature)
     kw = {"max_tokens": max_tokens}
-    if "sampler" in sig.parameters:
+    params = sig.parameters
+    takes_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    # mlx-lm 0.32.2: sampler TIDAK bernama di signatur, diteruskan lewat **kwargs ke BatchGenerator. Versi pertama
+    # bench ini hanya mengirim sampler bila namanya tercantum → mlx berjalan greedy (token/ronde identik 3 ronde).
+    if "sampler" in params or takes_kwargs:
         kw["sampler"] = sampler
-    elif "samplers" in sig.parameters:
-        kw["samplers"] = None
-    if "verbose" in sig.parameters:
+    else:
+        raise RuntimeError(f"batch_generate tidak menerima sampler: {sig}")
+    if "verbose" in params:
         kw["verbose"] = False
+    if "return_token_ids" in params:
+        kw["return_token_ids"] = True
 
     def count(resp) -> int:
-        for attr in ("tokens", "token_ids"):
+        for attr in ("token_ids", "tokens"):
             v = getattr(resp, attr, None)
             if isinstance(v, list):
                 return sum(len(x) for x in v)
