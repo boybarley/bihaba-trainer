@@ -15,6 +15,15 @@
 # semua lapis, GPU kosong = sah): 15,7 sampel/s dinding; ±553 tok/s versi mlx-lm; eval 200 baris
 # exact 100%. Tugas json-extract v1 JENUH → dipakai untuk kecepatan & konsistensi, bukan adu kualitas.
 
+[rollout]
+# Ditulis 2026-12-11 SEBELUM bench rollout dijalankan. Pembanding terkuat = mlx-lm batch_generate (G sampel sekaligus),
+# bukan generasi berurutan. Keduanya memakai adapter/kartu yang sama, temperature 1, prompt json-extract.
+# ≥ 1,6×  → bangun fitur RL di engine (muat ulang kartu tanpa restart, logprob, n-sampel berbagi prefix).
+# 1,0–1,6× → putuskan setelah waktu langkah gradien diukur (porsi rollout dalam satu langkah GRPO).
+# < 1,0×  → rollout di MLX; engine dipakai untuk eval & sajian saja. Jangan bangun fitur RL engine dulu.
+engine_vs_mlx_batch_rasio_bangun = 1.6
+engine_vs_mlx_batch_rasio_tunda = 1.0
+
 [grpo]
 # Taruhan utama: rollout di engine bihaba. Eval setara = selisih skor eval ≤ 1 poin.
 detik_per_langkah_rasio_min = 1.6     # baseline / kita

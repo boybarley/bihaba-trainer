@@ -713,6 +713,36 @@ class TestKartuEngineClient(unittest.TestCase):
         self.assertNotEqual([r["output"] for r in r0.rows], [r["output"] for r in r1.rows])
 
 
+from bihaba_trainer import bench_rollout as br  # noqa: E402
+
+
+class TestBenchRollout(unittest.TestCase):
+    def test_ronde_berselang_seling_dan_median(self):
+        calls, t = [], [0.0]
+        def mk(name, dt, ntok):
+            def run(prompts, group, seed):
+                calls.append((name, seed))
+                t[0] += dt
+                return ntok
+            return run
+        res = br.run_rounds({"a": mk("a", 1.0, 100), "b": mk("b", 2.0, 100)}, [[1]], 2, rounds=3, seed=10,
+                            pause_s=1.0, sleep=lambda s: None, clock=lambda: t[0])
+        self.assertEqual(calls, [("a", 10), ("b", 10), ("b", 11), ("a", 11), ("a", 12), ("b", 12)])  # urutan dibalik
+        self.assertEqual(res["a"]["median_tok_per_s"], 100.0)
+        self.assertEqual(res["b"]["median_tok_per_s"], 50.0)
+
+    def test_engine_backend_g_sampel_berbeda_dan_deterministik(self):
+        with EngineClient(FAKE + ["--kartu", "--card", "uji=/x"], cards=["uji"]) as e:
+            e.probe_cards()
+            run = br.engine_backend(e, max_tokens=5, temperature=1.0, cards={"uji": 1.0})
+            self.assertEqual(run([[1, 2], [3]], 4, 7), 2 * 4 * 5)
+            seen = []
+            orig = e.generate
+            e.generate = lambda *a, **k: (seen.append(k["seed"]), orig(*a, **k))[1]
+            run([[1, 2]], 4, 7)
+            self.assertEqual(len(set(seen)), 4)                                 # tiap sampel seed berbeda
+
+
 class TestCliBuatData(unittest.TestCase):
     def test_deterministik_lintas_run(self):
         from bihaba_trainer.cli import main

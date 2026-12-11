@@ -235,6 +235,48 @@ def cmd_kartu(a) -> int:
     return 0
 
 
+def cmd_bench_rollout(a) -> int:
+    from .bench_rollout import engine_backend as eb, mlx_batch_backend, run_rounds  # noqa: PLC0415
+    from .eval import load_rows  # noqa: PLC0415
+    from .rollout import EngineClient  # noqa: PLC0415
+    st = guard.read_status()
+    why = guard.check(st, need_gb=4.0)
+    for w in why:
+        print("PERINGATAN:", w)
+    if why and not a.paksa:
+        print("Ditolak: angka tidak akan sah. Ulangi saat GPU kosong (atau --paksa untuk uji alur saja).")
+        return 2
+    tok = _tokenizer(a.model)
+    if tok is None:
+        return 1
+    rows = load_rows(a.data, a.prompts)
+    prompts = [tok.format_chat_with_prefix(r["messages"][:-1])[0] for r in rows]
+    serve_link.import_serve()
+    from bihaba_serve import cards as C  # noqa: PLC0415
+    card = C.load_card(a.adapter, "uji")
+    C.check_card_for_base(card, a.model)
+    mlx_run, api = mlx_batch_backend(str(Path(a.model).expanduser()), adapter=a.adapter, max_tokens=a.max_tokens,
+                                     temperature=a.temp)
+    print("mlx:", api)
+    with EngineClient.for_model(a.model, cards=[("uji", str(card.path), card.scale)]) as client:
+        eng_run = eb(client, max_tokens=a.max_tokens, temperature=a.temp, cards={"uji": 1.0})
+        eng_run(prompts[:1], 1, 0)                                         # pemanasan (bukan diukur)
+        mlx_run(prompts[:1], 1, 0)
+        res = run_rounds({"engine": eng_run, "mlx_batch": mlx_run}, prompts, a.group, a.rounds, a.seed, a.jeda)
+    for n, r in res.items():
+        print(f"{n:10s} median {r['median_tok_per_s']:.1f} tok/s (min {r['min']:.1f}, maks {r['max']:.1f}), "
+              f"token/ronde {[x['tokens'] for x in r['rounds']]}")
+    ratio = res["engine"]["median_tok_per_s"] / max(res["mlx_batch"]["median_tok_per_s"], 1e-9)
+    keputusan = ("BANGUN fitur RL engine" if ratio >= 1.6 else
+                 "TUNDA: ukur waktu gradien dulu" if ratio >= 1.0 else "ROLLOUT DI MLX, engine untuk eval/sajian")
+    print(f"rasio engine/mlx_batch = {ratio:.2f}x → {keputusan} | sah={not why}")
+    if a.out:
+        from .manifest import write_json_atomic  # noqa: PLC0415
+        write_json_atomic(Path(a.out) / "bench_rollout.json", {"ratio": ratio, "keputusan": keputusan, "sah": not why,
+                          "status": vars(st), "args": vars(a) | {"fn": None}, "mlx_api": api, "hasil": res})
+    return 0
+
+
 def cmd_baseline(a) -> int:
     from .baseline import run  # noqa: PLC0415
     return run(model=a.model, data_dir=a.data, runs_dir=a.runs, iters=a.iters, batch_size=a.batch_size, lr=a.lr,
@@ -290,6 +332,20 @@ def main(argv=None) -> int:
     bl.add_argument("--max-seq", type=int, default=512)
     bl.add_argument("--paksa", action="store_true", help="jalan meski GPU sibuk (angka kecepatan TIDAK SAH)")
     bl.set_defaults(fn=cmd_baseline)
+    r = sub.add_parser("bench-rollout", help="G sampel/prompt: engine+kartu vs mlx-lm batch_generate+adapter")
+    r.add_argument("--model", required=True)
+    r.add_argument("--adapter", required=True, help="folder adapter mlx-lm (dipakai kedua sisi)")
+    r.add_argument("--data", default="data/json-extract/train.jsonl")
+    r.add_argument("--prompts", type=int, default=16)
+    r.add_argument("--group", type=int, default=8)
+    r.add_argument("--max-tokens", type=int, default=64)
+    r.add_argument("--temp", type=float, default=1.0)
+    r.add_argument("--rounds", type=int, default=3)
+    r.add_argument("--jeda", type=float, default=5.0)
+    r.add_argument("--seed", type=int, default=1234)
+    r.add_argument("--out", default=None)
+    r.add_argument("--paksa", action="store_true")
+    r.set_defaults(fn=cmd_bench_rollout)
     k = sub.add_parser("kartu", help="ekspor adapter mlx-lm ke kartu bihaba-card/1 (divalidasi pembaca server)")
     k.add_argument("--adapter", required=True, help="folder keluaran mlx_lm.lora")
     k.add_argument("--base", required=True, help="model base yang dipakai SAAT LATIH (base_hash diambil dari sini)")
