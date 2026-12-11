@@ -770,6 +770,71 @@ class TestCekSampling(unittest.TestCase):
             self.assertEqual(out, again)                              # seed sama → identik
 
 
+from bihaba_trainer.tasks import json_extract_v2 as je2  # noqa: E402
+
+
+class TestJsonExtractV2(unittest.TestCase):
+    SIZES = {"train": 400, "valid": 20, "eval": 100}
+
+    def setUp(self):
+        self.sp = je2.generate(11, self.SIZES)
+
+    def test_deterministik_tanpa_kebocoran(self):
+        self.assertEqual(self.sp, je2.generate(11, self.SIZES))
+        texts = [r["messages"][1]["content"] for v in self.sp.values() for r in v]
+        self.assertEqual(len(texts), len(set(texts)))
+
+    def test_target_skor_penuh(self):
+        for r in self.sp["eval"]:
+            self.assertEqual(je2.score(r["messages"][2]["content"], r["answer"]),
+                             {"valid": True, "exact": True, "field_acc": 1.0, "items_f1": 1.0})
+            self.assertAlmostEqual(je2.reward(r["messages"][2]["content"], r["answer"]), 1.0)
+
+    def test_tantangan_benar_benar_ada(self):
+        rows = self.sp["train"]
+        kor = [r for r in rows if "instead of" in r["messages"][1]["content"]]
+        self.assertGreater(len(kor), 80)                                  # ±35% berisi koreksi
+        for r in kor:
+            t = r["messages"][1]["content"]
+            new_s, old_s = t.split("Actually, make the ")[1].split(" instead of ")
+            self.assertNotEqual(new_s.rsplit(" ", 1)[1], old_s.rstrip("."))  # qty baru ≠ qty lama
+        multi = sum(len(r["answer"]["items"]) > 1 for r in rows)
+        self.assertGreater(multi, 200)
+        for r in rows:                                                    # item pengecoh tidak pernah di jawaban
+            t = r["messages"][1]["content"]
+            if "don't send the " in t:
+                decoy = t.split("don't send the ")[1].split(",")[0]
+                self.assertNotIn(decoy, [x["item"] for x in r["answer"]["items"]])
+        self.assertTrue(0.2 < sum(r["answer"]["express"] for r in rows) / len(rows) < 0.6)
+
+    def test_skor(self):
+        ans = {"name": "Bob", "city": "Oslo", "items": [{"item": "socks", "qty": 3}, {"item": "scarf", "qty": 1}],
+               "express": True}
+        J = lambda **kw: json.dumps({**ans, **kw})
+        self.assertEqual(je2.score(J(), ans)["exact"], True)
+        swapped = je2.score(J(items=ans["items"][::-1]), ans)              # urutan salah: tidak exact, F1 penuh
+        self.assertEqual((swapped["exact"], swapped["items_f1"]), (False, 1.0))
+        half = je2.score(J(items=ans["items"][:1]), ans)                    # satu item hilang
+        self.assertAlmostEqual(half["items_f1"], 2 / 3)
+        self.assertEqual(je2.score(J(items=[{"item": "socks", "qty": "3"}]), ans)["items_f1"], 0.0)  # qty string
+        self.assertEqual(je2.score(J(express="true"), ans)["exact"], False)
+        self.assertAlmostEqual(je2.score(J(express="true"), ans)["field_acc"], 0.75)
+        self.assertEqual(je2.score("Sure: {}", ans)["valid"], False)
+        self.assertEqual(je2.score(J(extra=1), ans)["exact"], False)
+        self.assertAlmostEqual(je2.reward("x", ans), 0.0)
+
+    def test_eval_memakai_skor_v2(self):
+        if not HAVE_SERVE:
+            self.skipTest("bihaba_serve tidak ada")
+        from bihaba_trainer.tasks import TASKS
+        tok = fake_tokenizer()
+        rows = self.sp["eval"][:5]
+        scorer = TASKS[rows[0]["task"]].score
+        res = evaluate(rows, lambda p: tok.encode_raw(rows[0]["messages"][2]["content"]), tok, scorer)
+        self.assertEqual(res.n, 5)
+        self.assertIn("items_f1", res.rows[0])
+
+
 class TestCliBuatData(unittest.TestCase):
     def test_deterministik_lintas_run(self):
         from bihaba_trainer.cli import main

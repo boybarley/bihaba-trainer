@@ -7,7 +7,7 @@
 *Server-identical tokenization · `bihaba-card/1` export · base fingerprinting · measured, not claimed*
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.1.0.dev8-111111?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.1.0.dev9-111111?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/platform-Apple_Silicon_(MLX)-111111?style=flat-square&logo=apple" alt="Apple Silicon">
   <a href="https://github.com/boybarley/bihaba-serve"><img src="https://img.shields.io/badge/serves_with-bihaba--serve-111111?style=flat-square" alt="bihaba-serve"></a>
   <a href="https://bihaba.id/"><img src="https://img.shields.io/badge/ecosystem-bihaba.id-111111?style=flat-square" alt="bihaba.id"></a>
@@ -31,7 +31,7 @@ The guiding rule is **what you train is what you serve**:
 - Every claim about being better comes with a threshold written down **before** the measurement
   ([`bench/ambang.toml`](bench/ambang.toml)).
 
-> **Status: early development (0.1.0.dev8).** The end-to-end path (data → LoRA → card → served) is proven on a
+> **Status: early development (0.1.0.dev9).** The end-to-end path (data → LoRA → card → served) is proven on a
 > 0.3B model. The project's own GRPO loop is next. Command names are in Indonesian, like the scripts in bihaba-serve.
 
 ## Results (Apple M1 Max, 64 GB)

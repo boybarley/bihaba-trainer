@@ -335,7 +335,7 @@ def main(argv=None) -> int:
     d.add_argument("--max-len", type=int, default=None)
     d.set_defaults(fn=cmd_data)
     b = sub.add_parser("buat-data", help="bangkitkan data sintetis (train/valid/eval) dari seed")
-    b.add_argument("--tugas", default="json-extract", choices=["json-extract"])
+    b.add_argument("--tugas", default="json-extract", choices=["json-extract", "json-extract-v2"])
     b.add_argument("--seed", type=int, default=1234)
     b.add_argument("--n-train", type=int, default=2000)
     b.add_argument("--n-valid", type=int, default=100)
