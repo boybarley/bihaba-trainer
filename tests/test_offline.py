@@ -674,7 +674,7 @@ class TestKartu(unittest.TestCase):
             self.assertEqual(cmd[0], str(fake_bin))
             i = [j for j, x in enumerate(cmd) if x == "--card"]
             self.assertEqual([cmd[j + 1] for j in i], ["uji=/r/a.safetensors,20.0", "kode=/r/kode.safetensors"])
-            self.assertEqual(env["BIHABA_SHADER_DIR"], str(self.t))
+            self.assertEqual(env["BIHABA_SHADER_DIR"], str(self.t.resolve()))   # macOS: /var → /private/var
             for bad in [("a=b", "/r/x", None), ("uji", "/r/a,b.safetensors", None)]:
                 with self.subTest(bad), self.assertRaises(serve_link.ServeLinkError):
                     serve_link.engine_command(self.base, cards=[bad])
