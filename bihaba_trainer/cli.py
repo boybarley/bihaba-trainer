@@ -280,6 +280,42 @@ def cmd_bench_rollout(a) -> int:
     return 0
 
 
+def cmd_cek_sampling(a) -> int:
+    from .cek_sampling import distinct, engine_samples, mlx_samples  # noqa: PLC0415
+    from .eval import load_rows  # noqa: PLC0415
+    from .rollout import EngineClient  # noqa: PLC0415
+    tok = _tokenizer(a.model)
+    if tok is None:
+        return 1
+    rows = load_rows(a.data, a.prompts)
+    prompts = [tok.format_chat_with_prefix(r["messages"][:-1])[0] for r in rows]
+    cards_arg, active = None, None
+    if a.adapter:
+        serve_link.import_serve()
+        from bihaba_serve import cards as C  # noqa: PLC0415
+        card = C.load_card(a.adapter, "uji")
+        cards_arg, active = [("uji", str(card.path), card.scale)], {"uji": 1.0}
+    temps = [float(t) for t in a.temps.split(",")]
+    lab = "kartu" if a.adapter else "dasar"
+    with EngineClient.for_model(a.model, cards=cards_arg) as client:
+        same = [engine_samples(client, prompts[0], 1, temperature=1.0, seed=777, max_tokens=a.max_tokens,
+                               cards=active)[0] for _ in range(2)]
+        print(f"engine {lab}: seed sama 2x → {'IDENTIK' if same[0] == same[1] else 'BEDA (tidak deterministik)'}")
+        for t in temps:
+            for full in (True, False):
+                d = [distinct(engine_samples(client, p, a.group, temperature=t, seed=1000 * i, max_tokens=a.max_tokens,
+                                             cards=active, full=full)) for i, p in enumerate(prompts)]
+                print(f"engine {lab} T={t} {'penuh ' if full else 'bawaan'}: keluaran berbeda per prompt {d} (dari {a.group})")
+    if not a.tanpa_mlx:
+        from mlx_lm import load  # noqa: PLC0415
+        model, mtok = load(str(Path(a.model).expanduser()), adapter_path=a.adapter if a.adapter and Path(a.adapter).is_dir() else None)
+        for t in temps:
+            d = [distinct(mlx_samples(model, mtok, p, a.group, temperature=t, seed=1000 * i, max_tokens=a.max_tokens))
+                 for i, p in enumerate(prompts)]
+            print(f"mlx    {lab} T={t}       : keluaran berbeda per prompt {d} (dari {a.group})")
+    return 0
+
+
 def cmd_baseline(a) -> int:
     from .baseline import run  # noqa: PLC0415
     return run(model=a.model, data_dir=a.data, runs_dir=a.runs, iters=a.iters, batch_size=a.batch_size, lr=a.lr,
@@ -349,6 +385,16 @@ def main(argv=None) -> int:
     r.add_argument("--out", default=None)
     r.add_argument("--paksa", action="store_true")
     r.set_defaults(fn=cmd_bench_rollout)
+    cs = sub.add_parser("cek-sampling", help="hitung keluaran berbeda dari G sampel (engine vs mlx), T=1 dan 2")
+    cs.add_argument("--model", required=True)
+    cs.add_argument("--adapter", default=None, help="folder adapter mlx-lm (opsional; tanpa = model dasar)")
+    cs.add_argument("--data", default="data/json-extract/eval.jsonl")
+    cs.add_argument("--prompts", type=int, default=4)
+    cs.add_argument("--group", type=int, default=16)
+    cs.add_argument("--max-tokens", type=int, default=48)
+    cs.add_argument("--temps", default="1.0,2.0")
+    cs.add_argument("--tanpa-mlx", action="store_true")
+    cs.set_defaults(fn=cmd_cek_sampling)
     k = sub.add_parser("kartu", help="ekspor adapter mlx-lm ke kartu bihaba-card/1 (divalidasi pembaca server)")
     k.add_argument("--adapter", required=True, help="folder keluaran mlx_lm.lora")
     k.add_argument("--base", required=True, help="model base yang dipakai SAAT LATIH (base_hash diambil dari sini)")

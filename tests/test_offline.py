@@ -759,6 +759,17 @@ class TestBenchRollout(unittest.TestCase):
                          {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0})
 
 
+class TestCekSampling(unittest.TestCase):
+    def test_distinct_dan_engine_palsu(self):
+        from bihaba_trainer import cek_sampling as cs
+        self.assertEqual(cs.distinct([[1, 2], [1, 2], [1, 3]]), 2)
+        with EngineClient(FAKE) as e:
+            out = cs.engine_samples(e, [1, 2], 6, temperature=1.0, seed=5, max_tokens=4, cards=None)
+            self.assertEqual(cs.distinct(out), 6)                     # engine palsu: seed beda → keluaran beda
+            again = cs.engine_samples(e, [1, 2], 6, temperature=1.0, seed=5, max_tokens=4, cards=None)
+            self.assertEqual(out, again)                              # seed sama → identik
+
+
 class TestCliBuatData(unittest.TestCase):
     def test_deterministik_lintas_run(self):
         from bihaba_trainer.cli import main
