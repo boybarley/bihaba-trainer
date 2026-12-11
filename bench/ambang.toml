@@ -1,0 +1,24 @@
+# Ambang keputusan "unggul" — DITULIS SEBELUM ada angka (2026-12-11). Jangan diubah setelah melihat hasil;
+# kalau perlu direvisi, tambahkan entri baru dengan tanggal dan alasan, entri lama tetap tercatat.
+#
+# Pembanding: mlx-lm-lora di venv terpisah, data sama, eval sama, seed tercatat.
+# Pola adu: ronde berselang-seling, urutan dibalik tiap ronde, jeda pendingin, median + rentang min–max
+# (sama dengan bihaba-serve/scripts/banding_mlx.py). Run dengan beban GPU lain > 15% dinyatakan TIDAK SAH.
+
+[grpo]
+# Taruhan utama: rollout di engine bihaba. Eval setara = selisih skor eval ≤ 1 poin.
+detik_per_langkah_rasio_min = 1.6     # baseline / kita
+eval_selisih_maks_poin = 1.0
+
+[sft]
+# Kedua sisi menghitung gradien dengan MLX: kemungkinan besar seri. Syaratnya hanya tidak lebih buruk.
+token_latih_per_detik_rasio_min = 0.9
+eval_selisih_maks_poin = 1.0
+
+[memori]
+puncak_rasio_maks = 1.10              # kita / baseline
+
+[konsistensi]
+# Selisih logprob MLX (saat latih) vs engine (saat sajikan) pada token yang sama, adapter sama.
+# Ambang ditetapkan setelah tahap 1 mengukur derau numerik jalur TANPA adapter (lantai alaminya).
+logprob_selisih_maks = "belum ditetapkan"

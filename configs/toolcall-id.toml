@@ -1,0 +1,23 @@
+# CONTOH resep (belum bisa dijalankan: loop latih menyusul di tahap berikutnya).
+#
+# Catatan jujur: bihaba-serve saat ini BELUM merender `tools` maupun role `tool` (templates.py hanya
+# system/user/assistant). Data tool-calling dengan role `tool` akan ditolak loader. Sebelum resep ini dipakai,
+# dukungan tools harus masuk dulu ke template server (patch bihaba-next) agar format latih = format sajian.
+
+[resep]
+nama   = "toolcall-id"
+metode = "sft+grpo"
+model  = "~/models/Bihaba-bagus-pakai"
+data   = "data/toolcall-id-v1.jsonl"
+reward = "toolcall_skema"
+eval   = "toolcall_eval_v1"
+seed   = 1234
+
+[lora]
+# Expert MoE yang difusikan sengaja belum ditarget (format LoRA expert rawan tidak cocok, overhead engine besar).
+target = ["attn", "deltanet", "shared_expert"]
+rank   = 16
+alpha  = 32
+
+[pengaman]
+butuh_memori_gb = 40       # perkiraan, diganti angka terukur setelah tahap 0

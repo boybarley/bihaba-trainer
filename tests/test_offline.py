@@ -1,0 +1,326 @@
+"""Tes offline bihaba-trainer (tanpa GPU, tanpa model, tanpa mlx).
+
+  .venv/bin/python -m unittest discover -s tests -v        (atau: make test)
+
+Template dan tokenizer diambil dari bihaba_serve ASLI (BIHABA_SERVE_DIR, default ~/bihaba-next/python);
+hanya tokenizer.json yang dipalsukan. Engine dipalsukan oleh tests/fake/fake_engine.py yang meniru protokol v15.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from bihaba_trainer import guard, serve_link  # noqa: E402
+from bihaba_trainer.cli import PROBE, template_consistency  # noqa: E402
+from bihaba_trainer.data import DataError, load_dataset, render_conversation  # noqa: E402
+from bihaba_trainer.manifest import build_manifest, config_hash, sha256_file, write_json_atomic  # noqa: E402
+from bihaba_trainer.rollout import EngineClient, EngineError  # noqa: E402
+
+FAKE = [sys.executable, str(ROOT / "tests" / "fake" / "fake_engine.py")]
+try:
+    serve_link.import_serve()
+    HAVE_SERVE = True
+except serve_link.ServeLinkError:
+    HAVE_SERVE = False
+
+SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>"]
+SPLIT = re.compile("(" + "|".join(re.escape(s) for s in SPECIAL) + ")")
+
+
+class _Enc:
+    def __init__(self, ids):
+        self.ids = ids
+
+
+class FakeRawTokenizer:
+    """Pengganti `tokenizers.Tokenizer`: token spesial = satu id, sisanya per karakter (BPE nyata menggabung, tapi
+    yang diuji di sini adalah KESAMAAN jalur latih vs jalur server, bukan kualitas tokenisasi)."""
+
+    def encode(self, text, add_special_tokens=False):
+        ids = []
+        for part in SPLIT.split(text):
+            if part in SPECIAL:
+                ids.append(100_000 + SPECIAL.index(part))
+            else:
+                ids.extend(ord(c) for c in part)
+        return _Enc(ids)
+
+    def token_to_id(self, s):
+        return 100_000 + SPECIAL.index(s) if s in SPECIAL else None
+
+
+def fake_tokenizer(template="qwen35"):
+    """ResilientTokenizer ASLI dari bihaba_serve, hanya `_tok` yang dipalsukan → format_chat_with_prefix asli teruji."""
+    from bihaba_serve.tokenizer import ResilientTokenizer
+    tok = ResilientTokenizer.__new__(ResilientTokenizer)
+    tok.template, tok._tok, tok._mode = template, FakeRawTokenizer(), "fast_raw"
+    tok.eos_ids = {100_001}
+    return tok
+
+
+@unittest.skipUnless(HAVE_SERVE, "bihaba_serve tidak ditemukan (set BIHABA_SERVE_DIR)")
+class TestData(unittest.TestCase):
+    def setUp(self):
+        self.tok = fake_tokenizer()
+        self.fmt = serve_link.format_messages()
+
+    def test_identik_dengan_jalur_server(self):
+        self.assertEqual(template_consistency(self.tok, self.fmt), [])
+
+    def test_mutasi_template_ketahuan(self):
+        # Uji mutasi: kalau trainer memakai template lain (mis. tanpa blok think kosong), cek konsistensi HARUS gagal.
+        def fmt_salah(msgs, template, enable_thinking):
+            s, full = self.fmt(msgs, template=template, enable_thinking=enable_thinking)
+            return s, full.replace("<think>\n\n</think>\n\n", "")
+        self.assertEqual(len(template_consistency(self.tok, fmt_salah)), 2)
+
+    def test_bentuk_sampel_sama_dengan_id_sesi_server(self):
+        samples = list(render_conversation(PROBE, self.tok, self.fmt, source="x"))
+        self.assertEqual(len(samples), 2)
+        for s, k in zip(samples, (2, 4)):
+            prompt, _ = self.tok.format_chat_with_prefix(PROBE[:k])
+            expect = prompt + self.tok.encode_raw(PROBE[k]["content"]) + [self.tok.token_id("<|im_end|>")]
+            self.assertEqual(list(s.ids), expect)          # = "ids" sesi di daemon.py: prompt + raw + [im_end]
+            self.assertEqual(s.prompt_len, len(prompt))
+            self.assertEqual(s.ids[-1], 100_001)
+
+    def test_train_false_dilewati(self):
+        msgs = [dict(m) for m in PROBE]
+        msgs[2]["train"] = False
+        s = list(render_conversation(msgs, self.tok, self.fmt, source="x"))
+        self.assertEqual(len(s), 1)
+        self.assertEqual(s[0].source, "x#1")
+
+    def test_data_tidak_valid_ditolak(self):
+        bad = {
+            "role tool": [{"role": "user", "content": "a"}, {"role": "tool", "content": "{}"}],
+            "asisten duluan": [{"role": "assistant", "content": "a"}, {"role": "user", "content": "b"}],
+            "jawaban kosong": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "  "}],
+            "tanpa asisten": [{"role": "user", "content": "a"}],
+            "system di tengah": [{"role": "user", "content": "a"}, {"role": "system", "content": "s"},
+                                 {"role": "assistant", "content": "b"}],
+            "content bukan str": [{"role": "user", "content": None}, {"role": "assistant", "content": "b"}],
+            "kosong": [],
+        }
+        for name, msgs in bad.items():
+            with self.subTest(name), self.assertRaises(DataError):
+                list(render_conversation(msgs, self.tok, self.fmt, source="x"))
+
+    def test_max_len(self):
+        with self.assertRaisesRegex(DataError, "max_len"):
+            list(render_conversation(PROBE, self.tok, self.fmt, source="x", max_len=20))
+
+    def _jsonl(self, rows):
+        f = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8")
+        for r in rows:
+            f.write((r if isinstance(r, str) else json.dumps(r)) + "\n")
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def test_dataset_dan_hash(self):
+        p = self._jsonl([{"messages": PROBE}, "", {"messages": PROBE[1:3]}])
+        ds = load_dataset(p, self.tok, self.fmt)
+        self.assertEqual(len(ds.samples), 3)
+        self.assertEqual(ds.n_tokens, sum(len(s.ids) for s in ds.samples))
+        h = ds.token_hash()
+        self.assertEqual(h, load_dataset(p, self.tok, self.fmt).token_hash())          # deterministik
+        p2 = self._jsonl([{"messages": PROBE[1:3]}, {"messages": PROBE}])
+        self.assertNotEqual(h, load_dataset(p2, self.tok, self.fmt).token_hash())      # urutan berpengaruh
+        msgs = [dict(m) for m in PROBE]
+        msgs[4]["content"] += "."
+        p3 = self._jsonl([{"messages": msgs}, {"messages": PROBE[1:3]}])
+        self.assertNotEqual(h, load_dataset(p3, self.tok, self.fmt).token_hash())      # isi berpengaruh
+
+    def test_hash_peka_batas_prompt(self):
+        # Token sama, batas loss beda → hash wajib beda (mask adalah bagian dari apa yang dilatih).
+        from bihaba_trainer.data import Dataset, Sample
+        a = Dataset((Sample((1, 2, 3), 1, "a"),), "qwen35")
+        b = Dataset((Sample((1, 2, 3), 2, "a"),), "qwen35")
+        c = Dataset((Sample((1, 2, 3), 1, "a"),), "chatml")
+        self.assertEqual(len({a.token_hash(), b.token_hash(), c.token_hash()}), 3)
+
+    def test_error_menyebut_baris(self):
+        p = self._jsonl([{"messages": PROBE}, "{rusak", {"messages": PROBE}])
+        with self.assertRaisesRegex(DataError, r":2: JSON tidak valid"):
+            load_dataset(p, self.tok, self.fmt)
+        p = self._jsonl([{"messages": PROBE}, {"messages": [{"role": "tool", "content": "x"}]}])
+        with self.assertRaisesRegex(DataError, r":2: .*tool"):
+            load_dataset(p, self.tok, self.fmt)
+
+
+class TestServeLink(unittest.TestCase):
+    def test_dir_salah_ditolak_jelas(self):
+        old = os.environ.get("BIHABA_SERVE_DIR")
+        os.environ["BIHABA_SERVE_DIR"] = "/tidak/ada"
+        try:
+            with self.assertRaisesRegex(serve_link.ServeLinkError, "BIHABA_SERVE_DIR"):
+                serve_link.serve_python_dir()
+        finally:
+            if old is None:
+                os.environ.pop("BIHABA_SERVE_DIR")
+            else:
+                os.environ["BIHABA_SERVE_DIR"] = old
+
+    def test_git_state_bukan_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(serve_link.git_state(d))
+
+
+class TestManifest(unittest.TestCase):
+    def test_config_hash_tidak_peduli_urutan_kunci(self):
+        self.assertEqual(config_hash({"a": 1, "b": {"c": 2, "d": 3}}), config_hash({"b": {"d": 3, "c": 2}, "a": 1}))
+        self.assertNotEqual(config_hash({"a": 1}), config_hash({"a": 2}))
+
+    def test_tulis_atomik_dan_isi(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = build_manifest(seed=7, config={"lr": 1e-4}, data_hash="ab", n_samples=3, n_tokens=99,
+                               serve_git={"commit": "x", "dirty": False}, trainer_git=None)
+            p = Path(d) / "run" / "manifest.json"
+            write_json_atomic(p, m)
+            back = json.loads(p.read_text())
+            self.assertEqual(back["seed"], 7)
+            self.assertEqual(back["config_sha256"], config_hash({"lr": 1e-4}))
+            self.assertEqual(os.listdir(p.parent), ["manifest.json"])     # tidak ada sisa file .tmp
+            self.assertEqual(len(sha256_file(p)), 64)
+
+    def test_tulis_gagal_tidak_merusak_file_lama(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.json"
+            write_json_atomic(p, {"v": 1})
+            with self.assertRaises(TypeError):
+                write_json_atomic(p, {"v": object()})                    # tidak bisa diserialisasi
+            self.assertEqual(json.loads(p.read_text()), {"v": 1})
+            self.assertEqual(os.listdir(d), ["m.json"])
+
+
+VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               100000.
+Pages active:                             900000.
+Pages inactive:                           200000.
+Pages speculative:                         50000.
+Pages throttled:                               0.
+Pages wired down:                         400000.
+Pages purgeable:                           10000.
+"""
+IOREG = '''+-o AGXAcceleratorG13X  <class AGXAcceleratorG13X>
+    | "PerformanceStatistics" = {"In use system memory"=123,"Device Utilization %"=37,"Renderer Utilization %"=35}
+'''
+PS = """  101 /Users/m/.local/share/bihaba-serve/bihaba-qwen35 /Users/m/models/B --daemon
+  202 python3 -m bihaba_serve.cli serve --port 8090
+  303 /usr/bin/vim bihaba-qwen35.txt
+  404 /Applications/Foo.app/Contents/MacOS/Foo
+  505 /Users/m/bihaba-next/build/bihaba-transformer /m --daemon
+"""
+
+
+class TestGuard(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(guard.parse_vm_stat(VM_STAT), (100000 + 200000 + 50000 + 10000) * 16384)
+        self.assertEqual(guard.parse_gpu_util(IOREG), 37)
+        self.assertIsNone(guard.parse_gpu_util("tidak ada"))
+        procs = guard.parse_engine_procs(PS, self_pid=505)
+        self.assertEqual([p for p, _ in procs], [101, 202])               # vim & Foo bukan engine; diri sendiri dilewati
+        with self.assertRaises(ValueError):
+            guard.parse_vm_stat("format lain")
+
+    def test_check(self):
+        St = guard.Status
+        self.assertEqual(guard.check(St(64, 40.0, 3, []), need_gb=30), [])
+        self.assertEqual(len(guard.check(St(64, 20.0, 3, []), need_gb=30)), 1)
+        self.assertEqual(len(guard.check(St(64, 40.0, 80, []), need_gb=30)), 1)
+        self.assertEqual(len(guard.check(St(64, 40.0, None, [(1, "x")]), need_gb=30)), 1)
+        self.assertEqual(len(guard.check(St(None, None, None, []), need_gb=30)), 1)  # tak terbaca = ditolak
+
+
+class TestEngineClient(unittest.TestCase):
+    def test_generate_dan_stats(self):
+        with EngineClient(FAKE) as e:
+            self.assertEqual(e.meta["version"], "v15-palsu")
+            g = e.generate([1, 2, 3], max_tokens=5, seed=42)
+            self.assertEqual(len(g.tokens), 5)
+            self.assertEqual(g.stats["tokens"], 4)                      # engine melapor n_dec = token - 1
+            self.assertEqual(g.stats["prompt_toks"], 3)
+
+    def test_seed_deterministik_antar_proses(self):
+        with EngineClient(FAKE) as a, EngineClient(FAKE) as b:
+            a.generate([5, 5], max_tokens=3)                            # riwayat berbeda di a
+            ta = a.generate([1, 2, 3], max_tokens=8, seed=9).tokens
+            tb = b.generate([1, 2, 3], max_tokens=8, seed=9).tokens
+            self.assertEqual(ta, tb)
+            self.assertNotEqual(ta, b.generate([1, 2, 3], max_tokens=8, seed=10).tokens)
+
+    def test_eos_menghentikan(self):
+        with EngineClient(FAKE) as e:
+            self.assertEqual(e.generate([7, 1], max_tokens=50, seed=1).tokens[-1], 999)
+            self.assertEqual(len(e.generate([7, 1], max_tokens=50, seed=1).tokens), 2)
+
+    def test_error_engine_lalu_lanjut(self):
+        with EngineClient(FAKE) as e:
+            with self.assertRaisesRegex(EngineError, "vocab"):
+                e.generate([1, 5000], max_tokens=3)
+            with self.assertRaisesRegex(EngineError, "max_seq"):
+                e.generate([1] * 250, max_tokens=10)
+            self.assertEqual(len(e.generate([1], max_tokens=2, seed=1).tokens), 2)   # protokol tetap sinkron
+            self.assertEqual(e.clear_state()["cleared"], True)
+
+    def test_validasi_sisi_klien(self):
+        with EngineClient(FAKE) as e:
+            for bad in ([], [1, -1], [1, "2"]):
+                with self.subTest(bad), self.assertRaises(ValueError):
+                    e.generate(bad, max_tokens=2)
+            with self.assertRaises(ValueError):
+                e.generate([1], max_tokens=0)
+            with self.assertRaisesRegex(ValueError, "require"):
+                e.generate([1], max_tokens=2, adapter="persona")       # field baru tanpa kemampuan → ditolak
+            with self.assertRaisesRegex(EngineError, "adapter"):
+                e.require("adapter")
+            e.require("cancel")
+
+    def test_engine_mati_di_tengah_request_tidak_menggantung(self):
+        with EngineClient(FAKE + ["--mati-setelah", "2"]) as e:
+            e.generate([1], max_tokens=4, seed=1)
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(EngineError, "berhenti di tengah"):
+                e.generate([1], max_tokens=10, seed=1)
+            self.assertLess(time.monotonic() - t0, 6)
+            with self.assertRaisesRegex(EngineError, "sudah berhenti"):
+                e.generate([1], max_tokens=2)
+
+    def test_gagal_siap(self):
+        with self.assertRaisesRegex(EngineError, "gagal siap"):
+            EngineClient(FAKE + ["--gagal-siap"])
+
+    def test_konkurensi_request_diserialkan(self):
+        # Dua thread berbagi satu klien: tanpa kunci, baris tok kedua request bisa tertukar. Diulang 5×.
+        for _ in range(5):
+            with EngineClient(FAKE) as e:
+                expect = {s: e.generate([1, 2], max_tokens=30, seed=s).tokens for s in range(8)}
+                got, errs = {}, []
+
+                def kerja(s):
+                    try:
+                        got[s] = e.generate([1, 2], max_tokens=30, seed=s).tokens
+                    except Exception as ex:  # noqa: BLE001
+                        errs.append(ex)
+                th = [threading.Thread(target=kerja, args=(s,)) for s in range(8)]
+                for t in th:
+                    t.start()
+                for t in th:
+                    t.join(10)
+                self.assertEqual(errs, [])
+                self.assertEqual(got, expect)
+
+
+if __name__ == "__main__":
+    unittest.main()
