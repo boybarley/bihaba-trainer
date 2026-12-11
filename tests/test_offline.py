@@ -745,6 +745,19 @@ class TestBenchRollout(unittest.TestCase):
             run([[1, 2]], 4, 7)
             self.assertEqual(len(set(seen)), 4)                                 # tiap sampel seed berbeda
 
+    def test_engine_backend_mematikan_pemotongan_sampling(self):
+        class Rekam:
+            def __init__(self):
+                self.kw = None
+            def generate(self, p, **kw):
+                self.kw = kw
+                from bihaba_trainer.rollout import Generation
+                return Generation(tokens=[1, 2])
+        c = Rekam()
+        br.engine_backend(c, max_tokens=4, temperature=1.0, cards=None)([[1]], 1, 0)
+        self.assertEqual({k: c.kw[k] for k in ("temperature", "top_p", "top_k", "min_p")},
+                         {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0})
+
 
 class TestCliBuatData(unittest.TestCase):
     def test_deterministik_lintas_run(self):

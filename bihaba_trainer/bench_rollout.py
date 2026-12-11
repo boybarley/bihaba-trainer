@@ -35,15 +35,23 @@ def run_rounds(backends: dict[str, Backend], prompts: list, group: int, rounds: 
     return out
 
 
+# Bawaan SamplingConfig engine: top_p 0,95, top_k 40, min_p 0,05. make_sampler(temp) mlx-lm: semuanya mati.
+# Tanpa menyamakan ini, model yang yakin (p_top1 > 0,95) praktis greedy di engine (run 2026-12-12 00:00: token/ronde
+# engine identik 3 ronde, mlx bervariasi). Engine tetap hanya bisa memilih dari 64 logit teratas (topk_logits_64),
+# jadi distribusinya tidak pernah persis = kebijakan model; itu salah satu alasan rollout RL di MLX.
+ENGINE_FULL_SAMPLING = {"top_p": 1.0, "top_k": 0, "min_p": 0.0}
+
+
 def engine_backend(client, *, max_tokens: int, temperature: float, cards: dict | None,
                    eos_ids: set[int] = frozenset()) -> Backend:
-    """Token EOS tidak dihitung (mlx-lm juga tidak menghitungnya), agar jumlah token setara."""
+    """Token EOS tidak dihitung (mlx-lm juga tidak menghitungnya), agar jumlah token setara. Pemotongan sampling
+    engine dimatikan agar distribusinya sedekat mungkin dengan mlx (lihat ENGINE_FULL_SAMPLING)."""
     def run(prompts, group, seed):
         n = 0
         for pi, p in enumerate(prompts):
             for g in range(group):
                 toks = client.generate(p, max_tokens=max_tokens, seed=seed * 100_003 + pi * 1_009 + g,
-                                       temperature=temperature, cards=cards).tokens
+                                       temperature=temperature, cards=cards, **ENGINE_FULL_SAMPLING).tokens
                 n += sum(1 for t in toks if t not in eos_ids)
         return n
     return run
