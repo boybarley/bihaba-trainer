@@ -5,7 +5,11 @@ Prinsipnya: **yang dilatih = yang dilayani**. Template chat dan tokenizer diambi
 yang menyajikan model. Rollout dan eval berjalan di engine bihaba yang sebenarnya. Unggul berarti angka
 (`bench/ambang.toml`), bukan klaim.
 
-Status: **0.1.0.dev2**. Sudah ada: data → token identik dengan jalur server, manifest run, klien protokol engine,
+Status: **0.1.0.dev4**. Keluaran resmi trainer = **kartu Bihaba Modular `bihaba-card/1`** (kontrak = pembaca
+`bihaba_serve/cards.py`, butuh bihaba-serve ≥ `d06119c`). Adapter mlx-lm diekspor apa adanya (y = Wx + scale·α·xAB),
+`base_hash` diambil dari base yang dipakai saat latih, dan setiap kartu divalidasi ulang dengan pembaca server.
+
+Riwayat: 0.1.0.dev2. Sudah ada: data → token identik dengan jalur server, manifest run, klien protokol engine,
 pengaman memori/GPU, sidik jari model, tugas sintetis `json-extract`, eval (engine/mlx), dan baseline tahap 0
 (`mlx_lm.lora`). Belum ada: loop latih sendiri, adapter di engine.
 
@@ -17,7 +21,13 @@ M=$HOME/models/MNN-Pocket-0.3B-MLX-4bit
 .venv/bin/bihaba-train eval --model $M --data data/json-extract/eval.jsonl --backend engine --out runs/eval-dasar-engine
 .venv/bin/bihaba-train eval --model $M --data data/json-extract/eval.jsonl --backend mlx --out runs/eval-dasar-mlx
 .venv/bin/bihaba-train baseline --model $M --data data/json-extract        # menolak kalau GPU sibuk; --paksa = uji kebenaran saja
+R=$(ls -td runs/baseline-* | head -1)
+.venv/bin/bihaba-train kartu --adapter $R/adapter --base $M --domain json-extract       # → $R/card/json-extract.safetensors
+.venv/bin/bihaba-train eval --model $M --data data/json-extract/eval.jsonl --backend engine --adapter $R/card/json-extract.safetensors
 ```
+
+Eval engine dengan kartu didahului **probe**: request 1 token dengan nama kartu fiktif harus ditolak engine. Engine yang
+mengabaikan field `cards` (mis. qwen35 saat ini) membuat eval berhenti, bukan diam-diam memakai model dasar.
 
 ## Pasang (Mac)
 
@@ -42,6 +52,8 @@ cd ~/bihaba-trainer && make venv && make test && make cek
 | `bihaba_trainer/tasks/json_extract.py` | data sintetis dari seed + skor ketat (JSON murni, tipe dicek) |
 | `bihaba_trainer/eval/` | eval greedy, prompt dari jalur server, backend engine atau mlx-lm (+adapter) |
 | `bihaba_trainer/baseline.py` | tahap 0: `mlx_lm.lora`, metrik + manifest + verifikasi model utuh |
+| `bihaba_trainer/card.py` | ekspor adapter mlx-lm → `bihaba-card/1`, divalidasi `cards.load_card` + `check_card_for_base` server |
+| `bihaba_trainer/safetensors_io.py` | baca/tulis safetensors dengan stdlib (salin tensor byte-per-byte, tulis atomik) |
 | `bench/ambang.toml` | ambang "unggul", ditulis sebelum diukur |
 | `tests/` | tes offline + engine palsu yang meniru protokol v15 |
 

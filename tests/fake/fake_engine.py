@@ -10,6 +10,10 @@ Token deterministik dari (seed, prompt). Tanpa seed, engine asli bisa beda antar
 dibawa antar request) → di sini ditiru dengan penghitung request.
 
 Mode uji lewat argumen: --gagal-siap, --mati-setelah N (keluar di tengah request ke-N).
+Kartu: dengan --kartu, meniru engine transformer 1.8.6 (`--card nama=path[,skala]`, field `cards` per request divalidasi
+SEBELUM apa pun; nama tak dimuat → {"done":true,"baked":false,"error":"kartu tidak dimuat di engine ini: …"}),
+dan kartu aktif mengubah token (seperti adapter sungguhan). Tanpa --kartu: field `cards` DIABAIKAN diam-diam
+(seperti engine qwen35).
 """
 import json
 import signal
@@ -37,6 +41,8 @@ if "--gagal-siap" in args:
     print("ERROR: gagal memuat bobot", flush=True)
     sys.exit(3)
 mati = int(args[args.index("--mati-setelah") + 1]) if "--mati-setelah" in args else -1
+KARTU = "--kartu" in args
+loaded = {args[i + 1].split("=", 1)[0] for i, a in enumerate(args) if a == "--card" and i + 1 < len(args)}
 
 out({"ready": True, "cancel": True, "yield": True, "version": "v15-palsu", "arch": "fake", "max_seq": MAX_SEQ})
 n_req = 0
@@ -47,6 +53,18 @@ for line in sys.stdin:
         req = json.loads(line)
     except json.JSONDecodeError:
         continue
+    card_mix = 0
+    if KARTU and req.get("cards") is not None:
+        rc = req["cards"]
+        bad = None if isinstance(rc, dict) else "cards harus objek {nama: alpha}"
+        for k in (rc if isinstance(rc, dict) else {}):
+            if k not in loaded:
+                bad = f"kartu tidak dimuat di engine ini: {k}"
+                break
+        if bad:
+            out({"done": True, "baked": False, "error": bad, "tokens": 0})
+            continue
+        card_mix = sum(len(k) * 7919 + int(float(v) * 1000) for k, v in sorted(rc.items()))
     if req.get("cmd") == "clear_state":
         out({"cleared": True, "mb": 0.0})
         continue
@@ -60,7 +78,7 @@ for line in sys.stdin:
         out({"done": True, "error": "token id di luar vocab", "tokens": 0})
         continue
     seed = req.get("seed", 1234 + n_req)
-    state = (seed * 1_000_003 + sum((i + 1) * t for i, t in enumerate(pids))) % 2**31
+    state = (seed * 1_000_003 + sum((i + 1) * t for i, t in enumerate(pids)) + card_mix) % 2**31
     cancel = False
     toks = []
     for i in range(mt):

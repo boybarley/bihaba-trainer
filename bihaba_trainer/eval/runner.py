@@ -62,9 +62,9 @@ def evaluate(rows: list[dict], gen: Generate, tok, scorer: Callable[[str, dict],
                       seconds=time.perf_counter() - t0, rows=out)
 
 
-def engine_backend(client, *, max_tokens: int, seed: int) -> Generate:
+def engine_backend(client, *, max_tokens: int, seed: int, cards: dict[str, float] | None = None) -> Generate:
     def gen(prompt_ids: list[int]) -> list[int]:
-        return client.generate(prompt_ids, max_tokens=max_tokens, seed=seed, temperature=0.0).tokens
+        return client.generate(prompt_ids, max_tokens=max_tokens, seed=seed, temperature=0.0, cards=cards).tokens
     return gen
 
 

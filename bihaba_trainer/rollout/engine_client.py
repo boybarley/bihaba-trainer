@@ -9,6 +9,11 @@ Field yang tidak dikenal engine DIABAIKAN tanpa pesan. Karena itu field baru (ad
 dikirim kalau baris `ready` mengiklankan kemampuannya; kalau tidak, trainer bisa mengevaluasi model dasar sambil
 mengira adapter sedang dipakai. Lihat `require()`.
 
+Kartu (`"cards": {nama: alpha}`): engine transformer menolak nama kartu yang tidak dimuat, tetapi baris `ready`-nya
+belum mengiklankan dukungan kartu, dan engine lain (qwen35) mengabaikan field itu tanpa pesan. Karena itu klien
+MEMBUKTIKAN dukungan dengan probe: request 1 token dengan nama kartu yang pasti tidak ada harus ditolak engine.
+Hanya setelah probe lulus, generate() boleh membawa `cards`.
+
 Satu klien = satu proses engine = pemakaian eksklusif. Request diserialkan dengan kunci.
 """
 from __future__ import annotations
@@ -21,6 +26,7 @@ import threading
 from dataclasses import dataclass, field
 
 SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "rep_penalty", "max_spec")
+PROBE_CARD = "__bihaba_trainer_probe_tidak_ada__"
 
 
 class EngineError(RuntimeError):
@@ -34,8 +40,10 @@ class Generation:
 
 
 class EngineClient:
-    def __init__(self, cmd: list[str], env: dict | None = None):
+    def __init__(self, cmd: list[str], env: dict | None = None, cards: list[str] | None = None):
         self._lock = threading.Lock()
+        self.cards = list(cards or [])          # nama kartu yang dimuat saat start (--card)
+        self.cards_ok = False
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, env=env)
         line = self.proc.stdout.readline()
         try:
@@ -51,13 +59,35 @@ class EngineClient:
     def for_model(cls, model_dir, **kwargs) -> "EngineClient":
         from ..serve_link import engine_command  # noqa: PLC0415
         cmd, env = engine_command(model_dir, **kwargs)
-        return cls(cmd, env=env)
+        client = cls(cmd, env=env, cards=[c[0] for c in kwargs.get("cards") or []])
+        if client.cards:
+            try:
+                client.probe_cards()
+            except BaseException:
+                client.close()
+                raise
+        return client
+
+    def probe_cards(self) -> None:
+        """Buktikan engine benar-benar memakai field `cards` (lihat docstring modul)."""
+        with self._lock:
+            self._send({"prompt_ids": [0], "max_tokens": 1, "seed": 0, "cards": {PROBE_CARD: 1.0}})
+            while True:
+                msg = self._recv()
+                if msg.get("done"):
+                    break
+        err = str(msg.get("error") or "")
+        if PROBE_CARD not in err and "kartu" not in err:
+            raise EngineError("engine ini MENGABAIKAN field `cards` (probe kartu fiktif tidak ditolak): "
+                              "eval dengan kartu akan diam-diam memakai model dasar")
+        self.cards_ok = True
 
     def require(self, capability: str) -> None:
         if not self.meta.get(capability):
             raise EngineError(f"engine (versi {self.meta.get('version')}) tidak mengiklankan kemampuan `{capability}`")
 
-    def generate(self, prompt_ids: list[int], *, max_tokens: int, seed: int | None = None, **sampling) -> Generation:
+    def generate(self, prompt_ids: list[int], *, max_tokens: int, seed: int | None = None,
+                 cards: dict[str, float] | None = None, **sampling) -> Generation:
         unknown = set(sampling) - set(SAMPLING_FIELDS)
         if unknown:
             raise ValueError(f"field tidak dikenal: {sorted(unknown)} (field baru wajib lewat require())")
@@ -69,6 +99,13 @@ class EngineClient:
         if seed is not None:
             req["seed"] = int(seed)
         req.update({k: v for k, v in sampling.items() if v is not None})
+        if cards:
+            if not self.cards_ok:
+                raise EngineError("dukungan kartu belum terbukti: panggil probe_cards() dulu")
+            unknown_c = set(cards) - set(self.cards)
+            if unknown_c:
+                raise ValueError(f"kartu tidak dimuat di engine ini: {sorted(unknown_c)}")
+            req["cards"] = {str(k): float(v) for k, v in cards.items()}
         with self._lock:
             self._send(req)
             toks: list[int] = []

@@ -60,8 +60,12 @@ def load_tokenizer(model_dir: str | Path):
 
 
 def engine_command(model_dir: str | Path, *, top_k_moe: int = 0, max_spec: int = 7, max_seq: int = 16384,
-                   prefill_chunk: int | None = None, rep_penalty: float = 1.0) -> tuple[list[str], dict]:
-    """Perintah + env untuk menjalankan daemon engine, dengan argumen yang sama seperti EngineDaemon di server."""
+                   prefill_chunk: int | None = None, rep_penalty: float = 1.0,
+                   cards: list[tuple[str, str, float | None]] | None = None) -> tuple[list[str], dict]:
+    """Perintah + env untuk menjalankan daemon engine, dengan argumen yang sama seperti EngineDaemon di server.
+
+    cards: [(nama, file .safetensors, skala|None)] → `--card nama=path[,skala]`. Engine memotong skala di koma
+    TERAKHIR dan nama di '=' PERTAMA, jadi koma di path atau '=' di nama ditolak di sini."""
     import_serve()
     from bihaba_serve.daemon import default_prefill_chunk, engine_env, find_engine_binary  # noqa: PLC0415
     from bihaba_serve.detector import detect_model  # noqa: PLC0415
@@ -76,6 +80,10 @@ def engine_command(model_dir: str | Path, *, top_k_moe: int = 0, max_spec: int =
     ]
     if top_k_moe > 0:
         cmd += ["--top-k", str(top_k_moe)]
+    for name, path, scale in cards or []:
+        if not name or "=" in name or "," in str(path):
+            raise ServeLinkError(f"kartu {name!r} / path {path!r}: '=' di nama atau ',' di path tidak bisa dipakai engine")
+        cmd += ["--card", f"{name}={path}" + (f",{float(scale)!r}" if scale is not None else "")]
     return cmd, engine_env(bin_path)
 
 

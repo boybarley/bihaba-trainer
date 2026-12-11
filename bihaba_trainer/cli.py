@@ -6,6 +6,7 @@
   bihaba-train sidik --model DIR [--simpan f.json | --cek f.json]          # sha256 semua file model
   bihaba-train eval --model DIR --data eval.jsonl --backend engine|mlx [--adapter runs/x/adapter]
   bihaba-train baseline --model DIR --data data/json-extract [--paksa]      # tahap 0: mlx_lm.lora
+  bihaba-train kartu --adapter runs/x/adapter --base DIR --domain json-extract   # → bihaba-card/1
 """
 from __future__ import annotations
 
@@ -151,7 +152,8 @@ def cmd_eval(a) -> int:
     from .tasks import TASKS  # noqa: PLC0415
     adapter_sha = None
     if a.adapter:
-        af = Path(a.adapter) / "adapters.safetensors"
+        ap = Path(a.adapter)
+        af = ap / "adapters.safetensors" if ap.is_dir() else ap        # folder mlx-lm atau file kartu native
         if not af.is_file():
             print(f"GAGAL: adapter tidak ditemukan: {af}")
             return 1
@@ -169,13 +171,31 @@ def cmd_eval(a) -> int:
         return 1
     rows = load_rows(a.data, a.limit)
     scorer = TASKS[rows[0].get("task", "json-extract")].score
+    card_info = None
     if a.backend == "engine":
+        cards_arg, active = None, None
         if a.adapter:
-            print("engine belum mendukung adapter (tahap 1)")
-            return 1
-        with EngineClient.for_model(a.model) as client:
-            res = evaluate(rows, engine_backend(client, max_tokens=a.max_tokens, seed=a.seed), tok, scorer)
+            serve_link.import_serve()
+            from bihaba_serve import cards as C  # noqa: PLC0415
+            try:
+                card = C.load_card(a.adapter, "uji")
+                warns = C.check_card_for_base(card, a.model)
+            except C.CardError as e:
+                print("GAGAL kartu:", e)
+                return 1
+            for w in warns:
+                print("PERINGATAN kartu:", w)
+            # mlx-lm: skala wajib lewat argumen; native: dari metadata kartu.
+            cards_arg = [("uji", str(card.path), card.scale if card.kind == "mlx" else None)]
+            active = {"uji": a.alpha}
+            card_info = {"summary": card.summary(), "kind": card.kind, "alpha": a.alpha}
+            print("kartu:", card.summary())
+        with EngineClient.for_model(a.model, cards=cards_arg) as client:
+            res = evaluate(rows, engine_backend(client, max_tokens=a.max_tokens, seed=a.seed, cards=active), tok, scorer)
     else:
+        if a.adapter and not Path(a.adapter).is_dir():
+            print("GAGAL: backend mlx butuh folder adapter mlx-lm (kartu native dievaluasi lewat --backend engine)")
+            return 1
         res = evaluate(rows, mlx_backend(a.model, max_tokens=a.max_tokens, eos_ids=tok.eos_ids, adapter=a.adapter),
                        tok, scorer)
     peak = None
@@ -184,7 +204,7 @@ def cmd_eval(a) -> int:
         fn = getattr(mx, "get_peak_memory", None) or mx.metal.get_peak_memory
         peak = round(fn() / 1024 ** 3, 3)
     summ = {"backend": a.backend, "model": str(Path(a.model).expanduser()), "adapter": a.adapter,
-            "adapter_sha256": adapter_sha, "data": a.data, "seed": a.seed, "peak_mem_gb": peak, **res.summary()}
+            "adapter_sha256": adapter_sha, "card": card_info, "data": a.data, "seed": a.seed, "peak_mem_gb": peak, **res.summary()}
     print(json.dumps(summ, indent=1))
     if a.out:
         write_json_atomic(Path(a.out) / "summary.json", summ)
@@ -192,6 +212,26 @@ def cmd_eval(a) -> int:
             for r in res.rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
         print("hasil per baris:", Path(a.out) / "rows.jsonl")
+    return 0
+
+
+def cmd_kartu(a) -> int:
+    from .card import CardExportError, export_mlx_adapter  # noqa: PLC0415
+    out_dir = a.out or str(Path(a.adapter).parent / "card")
+    extra = {}
+    man = Path(a.adapter).parent / "manifest.json"
+    if man.is_file():
+        from .manifest import sha256_file  # noqa: PLC0415
+        extra["train_manifest_sha256"] = sha256_file(man)
+    try:
+        p = export_mlx_adapter(a.adapter, a.base, domain=a.domain, out_dir=out_dir, version=a.version, extra_meta=extra)
+    except CardExportError as e:
+        print("GAGAL:", e)
+        return 1
+    serve_link.import_serve()
+    from bihaba_serve import cards as C  # noqa: PLC0415
+    print("kartu:", C.load_card(p, a.domain).summary())
+    print("file:", p)
     return 0
 
 
@@ -235,6 +275,7 @@ def main(argv=None) -> int:
     e.add_argument("--limit", type=int, default=None)
     e.add_argument("--max-tokens", type=int, default=96)
     e.add_argument("--seed", type=int, default=1234)
+    e.add_argument("--alpha", type=float, default=1.0, help="kekuatan kartu (engine), 1.0 = setara mlx-lm")
     e.add_argument("--out", default=None, help="folder untuk summary.json + rows.jsonl")
     e.set_defaults(fn=cmd_eval)
     bl = sub.add_parser("baseline", help="tahap 0: LoRA mlx_lm.lora pada data yang sama (garis yang harus dikalahkan)")
@@ -249,6 +290,13 @@ def main(argv=None) -> int:
     bl.add_argument("--max-seq", type=int, default=512)
     bl.add_argument("--paksa", action="store_true", help="jalan meski GPU sibuk (angka kecepatan TIDAK SAH)")
     bl.set_defaults(fn=cmd_baseline)
+    k = sub.add_parser("kartu", help="ekspor adapter mlx-lm ke kartu bihaba-card/1 (divalidasi pembaca server)")
+    k.add_argument("--adapter", required=True, help="folder keluaran mlx_lm.lora")
+    k.add_argument("--base", required=True, help="model base yang dipakai SAAT LATIH (base_hash diambil dari sini)")
+    k.add_argument("--domain", required=True)
+    k.add_argument("--version", default="0.1.0")
+    k.add_argument("--out", default=None, help="folder keluaran (bawaan: <run>/card)")
+    k.set_defaults(fn=cmd_kartu)
     a = p.parse_args(argv)
     return a.fn(a)
 

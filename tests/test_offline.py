@@ -553,6 +553,166 @@ class TestCliEvalPengaman(unittest.TestCase):
             self.assertIn("di luar folder kerja", out)
 
 
+import struct as _struct  # noqa: E402
+
+from bihaba_trainer import card as card_mod, safetensors_io  # noqa: E402
+
+try:
+    from bihaba_serve import cards as SC  # noqa: E402
+    HAVE_CARDS = True
+except ImportError:
+    HAVE_CARDS = False
+
+
+def _f32(shape, base):
+    n = 1
+    for d in shape:
+        n *= d
+    return _struct.pack(f"<{n}f", *[(base + i) * 0.001 for i in range(n)])
+
+
+def make_base(d: Path, tag: bytes = b"w") -> Path:
+    d.mkdir(parents=True)
+    (d / "config.json").write_text(json.dumps({"model_type": "qwen3", "num_hidden_layers": 2,
+                                               "quantization": {"bits": 4, "group_size": 64}}))
+    safetensors_io.write(d / "model.safetensors", {"x": ("U8", [len(tag)], tag)}, {})
+    return d
+
+
+def make_mlx_adapter(d: Path, scale=20.0, rank=4) -> Path:
+    d.mkdir(parents=True)
+    t = {}
+    for layer in (0, 1):
+        for mod, din, dout in (("self_attn.q_proj", 16, 16), ("self_attn.v_proj", 16, 8), ("mlp.down_proj", 32, 16)):
+            pfx = f"model.layers.{layer}.{mod}"
+            t[pfx + ".lora_a"] = ("F32", [din, rank], _f32([din, rank], layer * 100))
+            t[pfx + ".lora_b"] = ("F32", [rank, dout], _f32([rank, dout], layer * 100 + 7))
+    safetensors_io.write(d / "adapters.safetensors", t, {})
+    (d / "adapter_config.json").write_text(json.dumps({"fine_tune_type": "lora",
+                                                       "lora_parameters": {"rank": rank, "scale": scale, "dropout": 0.0}}))
+    return d
+
+
+@unittest.skipUnless(HAVE_SERVE and HAVE_CARDS, "bihaba_serve dengan cards.py (>= d06119c) tidak ditemukan")
+class TestKartu(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+        old = os.environ.get("BIHABA_CACHE_DIR")
+        os.environ["BIHABA_CACHE_DIR"] = str(self.t / "cache")
+        self.addCleanup(lambda: os.environ.__setitem__("BIHABA_CACHE_DIR", old) if old is not None
+                        else os.environ.pop("BIHABA_CACHE_DIR", None))
+        self.base = make_base(self.t / "base")
+        self.adapter = make_mlx_adapter(self.t / "run" / "adapter")
+
+    def test_safetensors_roundtrip_dan_perataan(self):
+        p = self.t / "x.safetensors"
+        safetensors_io.write(p, {"b": ("F32", [2], _f32([2], 1)), "a": ("U8", [3], b"abc")}, {"k": "v"})
+        n = _struct.unpack("<Q", p.read_bytes()[:8])[0]
+        self.assertEqual(n % 8, 0)
+        meta, t = safetensors_io.read(p)
+        self.assertEqual(meta, {"k": "v"})
+        self.assertEqual(t["a"], ("U8", [3], b"abc"))
+        self.assertEqual(SC.st_header(p)["a"]["data_offsets"], [0, 3])        # dibaca juga oleh pembaca server
+
+    def test_ekspor_diterima_pembaca_server_dan_setara(self):
+        out = card_mod.export_mlx_adapter(self.adapter, self.base, domain="json-extract", out_dir=self.t / "run" / "card")
+        c = SC.load_card(out, "json-extract")
+        src = SC.load_card(self.adapter, "x")
+        self.assertEqual((c.kind, c.rank, c.scale, len(c.modules)), ("native", 4, 20.0, 6))
+        self.assertEqual(sorted(c.modules), sorted(src.modules))
+        self.assertEqual(c.base_hash, SC.base_hash(self.base))
+        self.assertEqual(c.meta["format"], "bihaba-card/1")
+        self.assertEqual(c.meta["base_bits"], 4)
+        _, a = safetensors_io.read(self.adapter / "adapters.safetensors")
+        _, b = safetensors_io.read(out)
+        for k, v in a.items():                                                # tensor disalin byte-per-byte
+            nk = k.replace(".lora_a", ".a").replace(".lora_b", ".b")
+            self.assertEqual(b[nk], v)
+        warns = SC.check_card_for_base(c, self.base)                          # tidak melempar: base sama
+        self.assertTrue(any("4-bit" in w for w in warns))                    # base 4-bit tetap diperingatkan server
+
+    def test_kartu_ditolak_di_base_lain(self):
+        out = card_mod.export_mlx_adapter(self.adapter, self.base, domain="j", out_dir=self.t / "card")
+        other = make_base(self.t / "base2", tag=b"lain")
+        with self.assertRaisesRegex(SC.CardError, "ditolak"):
+            SC.check_card_for_base(SC.load_card(out), other)
+
+    def test_keluaran_di_dalam_base_dan_domain_aneh_ditolak(self):
+        with self.assertRaises(model_guard.ModelGuardError):
+            card_mod.export_mlx_adapter(self.adapter, self.base, domain="j", out_dir=self.base / "kartu")
+        with self.assertRaises(card_mod.CardExportError):
+            card_mod.export_mlx_adapter(self.adapter, self.base, domain="../x", out_dir=self.t / "card")
+
+    def test_tanpa_scale_ditolak(self):
+        cfg = json.loads((self.adapter / "adapter_config.json").read_text())
+        del cfg["lora_parameters"]["scale"]
+        (self.adapter / "adapter_config.json").write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(card_mod.CardExportError, "scale"):
+            card_mod.export_mlx_adapter(self.adapter, self.base, domain="j", out_dir=self.t / "card")
+
+    def test_cli_kartu(self):
+        from bihaba_trainer.cli import main
+        buf = __import__("io").StringIO()
+        old, sys.stdout = sys.stdout, buf
+        try:
+            rc = main(["kartu", "--adapter", str(self.adapter), "--base", str(self.base), "--domain", "json-extract"])
+        finally:
+            sys.stdout = old
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertTrue((self.t / "run" / "card" / "json-extract.safetensors").is_file())
+        self.assertIn("rank 4, scale 20", buf.getvalue())
+
+    def test_engine_command_kartu(self):
+        from unittest import mock
+        import bihaba_serve.daemon as D
+        fake_bin = self.t / "bihaba-transformer"
+        with mock.patch.object(D, "find_engine_binary", return_value=fake_bin):
+            cmd, env = serve_link.engine_command(self.base, cards=[("uji", "/r/a.safetensors", 20.0),
+                                                                    ("kode", "/r/kode.safetensors", None)])
+            self.assertEqual(cmd[0], str(fake_bin))
+            i = [j for j, x in enumerate(cmd) if x == "--card"]
+            self.assertEqual([cmd[j + 1] for j in i], ["uji=/r/a.safetensors,20.0", "kode=/r/kode.safetensors"])
+            self.assertEqual(env["BIHABA_SHADER_DIR"], str(self.t))
+            for bad in [("a=b", "/r/x", None), ("uji", "/r/a,b.safetensors", None)]:
+                with self.subTest(bad), self.assertRaises(serve_link.ServeLinkError):
+                    serve_link.engine_command(self.base, cards=[bad])
+
+
+class TestKartuEngineClient(unittest.TestCase):
+    def test_probe_menolak_engine_yang_mengabaikan_kartu(self):
+        # Engine palsu TANPA --kartu meniru qwen35: field cards diabaikan diam-diam → probe wajib gagal.
+        with EngineClient(FAKE + ["--card", "uji=/x"], cards=["uji"]) as e:
+            with self.assertRaisesRegex(EngineError, "MENGABAIKAN"):
+                e.probe_cards()
+            with self.assertRaisesRegex(EngineError, "belum terbukti"):
+                e.generate([1, 2], max_tokens=3, seed=1, cards={"uji": 1.0})
+
+    def test_kartu_mengubah_keluaran_dan_nama_asing_ditolak(self):
+        with EngineClient(FAKE + ["--kartu", "--card", "uji=/x"], cards=["uji"]) as e:
+            e.probe_cards()
+            base = e.generate([1, 2], max_tokens=6, seed=1).tokens
+            pakai = e.generate([1, 2], max_tokens=6, seed=1, cards={"uji": 1.0}).tokens
+            self.assertNotEqual(base, pakai)
+            self.assertEqual(base, e.generate([1, 2], max_tokens=6, seed=1).tokens)   # kartu tidak terbawa
+            with self.assertRaisesRegex(ValueError, "tidak dimuat"):
+                e.generate([1, 2], max_tokens=3, cards={"lain": 1.0})
+
+    def test_eval_engine_dengan_kartu(self):
+        tok = fake_tokenizer() if HAVE_SERVE else None
+        if tok is None:
+            self.skipTest("bihaba_serve tidak ada")
+        rows = je.generate(5, {"eval": 4})["eval"]
+        with EngineClient(FAKE + ["--kartu", "--card", "uji=/x"], cards=["uji"]) as e:
+            e.probe_cards()
+            g0 = engine_backend(e, max_tokens=5, seed=1)
+            g1 = engine_backend(e, max_tokens=5, seed=1, cards={"uji": 1.0})
+            r0 = evaluate(rows, lambda p: g0([t % 999 for t in p][:200]), tok, je.score)
+            r1 = evaluate(rows, lambda p: g1([t % 999 for t in p][:200]), tok, je.score)
+        self.assertNotEqual([r["output"] for r in r0.rows], [r["output"] for r in r1.rows])
+
+
 class TestCliBuatData(unittest.TestCase):
     def test_deterministik_lintas_run(self):
         from bihaba_trainer.cli import main
