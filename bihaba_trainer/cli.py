@@ -2,15 +2,20 @@
 
   bihaba-train cek  --model ~/models/Bihaba-bagus-pakai [--mlx]   # lingkungan, template, pengaman; tanpa GPU
   bihaba-train data --model ~/models/Bihaba-bagus-pakai --data x.jsonl [--max-len N]
+  bihaba-train buat-data --tugas json-extract --seed 1234 --out data/json-extract
+  bihaba-train sidik --model DIR [--simpan f.json | --cek f.json]          # sha256 semua file model
+  bihaba-train eval --model DIR --data eval.jsonl --backend engine|mlx [--adapter runs/x/adapter]
+  bihaba-train baseline --model DIR --data data/json-extract [--paksa]      # tahap 0: mlx_lm.lora
 """
 from __future__ import annotations
 
 import argparse
+import json
 import platform
 import sys
 from pathlib import Path
 
-from . import __version__, guard, serve_link
+from . import __version__, guard, model_guard, serve_link
 from .data import DataError, load_dataset, render_conversation
 from .manifest import package_versions
 
@@ -105,6 +110,78 @@ def cmd_data(a) -> int:
     return 0
 
 
+def cmd_buat_data(a) -> int:
+    from .manifest import sha256_file, write_json_atomic  # noqa: PLC0415
+    from .tasks import TASKS  # noqa: PLC0415
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    sizes = {"train": a.n_train, "valid": a.n_valid, "eval": a.n_eval}
+    splits = TASKS[a.tugas].generate(a.seed, sizes)
+    meta = {"task": a.tugas, "seed": a.seed, "sizes": sizes}
+    for name, rows in splits.items():
+        p = out / f"{name}.jsonl"
+        with open(p, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        meta[f"{name}_sha256"] = sha256_file(p)
+    write_json_atomic(out / "meta.json", meta)
+    print(json.dumps(meta, indent=1))
+    return 0
+
+
+def cmd_sidik(a) -> int:
+    fp = model_guard.fingerprint(a.model)
+    total = sum(v["size"] for v in fp["files"].values())
+    print(f"{fp['path']}: {len(fp['files'])} file, {total / 1e9:.2f} GB")
+    if a.simpan:
+        model_guard.assert_outside(a.model, a.simpan)
+        Path(a.simpan).write_text(json.dumps(fp, indent=1))
+        print("disimpan:", a.simpan)
+    if a.cek:
+        d = model_guard.diff(json.loads(Path(a.cek).read_text()), fp)
+        print("UTUH" if not d else "BERUBAH:\n  " + "\n  ".join(d))
+        return 0 if not d else 1
+    return 0
+
+
+def cmd_eval(a) -> int:
+    from .eval import engine_backend, evaluate, load_rows, mlx_backend  # noqa: PLC0415
+    from .manifest import write_json_atomic  # noqa: PLC0415
+    from .rollout import EngineClient  # noqa: PLC0415
+    from .tasks import TASKS  # noqa: PLC0415
+    tok = _tokenizer(a.model)
+    if tok is None:
+        return 1
+    rows = load_rows(a.data, a.limit)
+    scorer = TASKS[rows[0].get("task", "json-extract")].score
+    if a.backend == "engine":
+        if a.adapter:
+            print("engine belum mendukung adapter (tahap 1)")
+            return 1
+        with EngineClient.for_model(a.model) as client:
+            res = evaluate(rows, engine_backend(client, max_tokens=a.max_tokens, seed=a.seed), tok, scorer)
+    else:
+        res = evaluate(rows, mlx_backend(a.model, max_tokens=a.max_tokens, eos_ids=tok.eos_ids, adapter=a.adapter),
+                       tok, scorer)
+    summ = {"backend": a.backend, "model": str(Path(a.model).expanduser()), "adapter": a.adapter, "data": a.data,
+            "seed": a.seed, **res.summary()}
+    print(json.dumps(summ, indent=1))
+    if a.out:
+        model_guard.assert_outside(a.model, a.out)
+        write_json_atomic(Path(a.out) / "summary.json", summ)
+        with open(Path(a.out) / "rows.jsonl", "w", encoding="utf-8") as f:
+            for r in res.rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print("hasil per baris:", Path(a.out) / "rows.jsonl")
+    return 0
+
+
+def cmd_baseline(a) -> int:
+    from .baseline import run  # noqa: PLC0415
+    return run(model=a.model, data_dir=a.data, runs_dir=a.runs, iters=a.iters, batch_size=a.batch_size, lr=a.lr,
+               num_layers=a.num_layers, seed=a.seed, max_seq=a.max_seq, force=a.paksa)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="bihaba-train")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -117,6 +194,42 @@ def main(argv=None) -> int:
     d.add_argument("--data", required=True)
     d.add_argument("--max-len", type=int, default=None)
     d.set_defaults(fn=cmd_data)
+    b = sub.add_parser("buat-data", help="bangkitkan data sintetis (train/valid/eval) dari seed")
+    b.add_argument("--tugas", default="json-extract", choices=["json-extract"])
+    b.add_argument("--seed", type=int, default=1234)
+    b.add_argument("--n-train", type=int, default=2000)
+    b.add_argument("--n-valid", type=int, default=100)
+    b.add_argument("--n-eval", type=int, default=200)
+    b.add_argument("--out", default="data/json-extract")
+    b.set_defaults(fn=cmd_buat_data)
+    s_ = sub.add_parser("sidik", help="sidik jari sha256 semua file model (simpan / cek)")
+    s_.add_argument("--model", required=True)
+    g = s_.add_mutually_exclusive_group()
+    g.add_argument("--simpan")
+    g.add_argument("--cek")
+    s_.set_defaults(fn=cmd_sidik)
+    e = sub.add_parser("eval", help="eval greedy lewat engine bihaba atau mlx-lm (prompt dari jalur server)")
+    e.add_argument("--model", required=True)
+    e.add_argument("--data", required=True)
+    e.add_argument("--backend", choices=["engine", "mlx"], default="engine")
+    e.add_argument("--adapter", default=None)
+    e.add_argument("--limit", type=int, default=None)
+    e.add_argument("--max-tokens", type=int, default=96)
+    e.add_argument("--seed", type=int, default=1234)
+    e.add_argument("--out", default=None, help="folder untuk summary.json + rows.jsonl")
+    e.set_defaults(fn=cmd_eval)
+    bl = sub.add_parser("baseline", help="tahap 0: LoRA mlx_lm.lora pada data yang sama (garis yang harus dikalahkan)")
+    bl.add_argument("--model", required=True)
+    bl.add_argument("--data", default="data/json-extract")
+    bl.add_argument("--runs", default="runs")
+    bl.add_argument("--iters", type=int, default=300)
+    bl.add_argument("--batch-size", type=int, default=8)
+    bl.add_argument("--lr", type=float, default=1e-4)
+    bl.add_argument("--num-layers", type=int, default=-1, help="-1 = semua lapis")
+    bl.add_argument("--seed", type=int, default=1234)
+    bl.add_argument("--max-seq", type=int, default=512)
+    bl.add_argument("--paksa", action="store_true", help="jalan meski GPU sibuk (angka kecepatan TIDAK SAH)")
+    bl.set_defaults(fn=cmd_baseline)
     a = p.parse_args(argv)
     return a.fn(a)
 

@@ -1,6 +1,6 @@
 [project]
 name = "bihaba-trainer"
-version = "0.1.0.dev1"
+version = "0.1.0.dev2"
 description = "Pelatih LoRA/RL lokal di Apple Silicon: yang dilatih = yang dilayani engine bihaba"
 readme = "README.md"
 license = "Apache-2.0"

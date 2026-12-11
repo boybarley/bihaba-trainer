@@ -58,6 +58,10 @@ class FakeRawTokenizer:
     def token_to_id(self, s):
         return 100_000 + SPECIAL.index(s) if s in SPECIAL else None
 
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join("" if t >= 100_000 and skip_special_tokens else
+                       (SPECIAL[t - 100_000] if t >= 100_000 else chr(t)) for t in ids)
+
 
 def fake_tokenizer(template="qwen35"):
     """ResilientTokenizer ASLI dari bihaba_serve, hanya `_tok` yang dipalsukan → format_chat_with_prefix asli teruji."""
@@ -320,6 +324,187 @@ class TestEngineClient(unittest.TestCase):
                     t.join(10)
                 self.assertEqual(errs, [])
                 self.assertEqual(got, expect)
+
+
+from bihaba_trainer import baseline, model_guard  # noqa: E402
+from bihaba_trainer.eval import engine_backend, evaluate  # noqa: E402
+from bihaba_trainer.tasks import json_extract as je  # noqa: E402
+
+
+class TestModelGuard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.m = Path(self.tmp.name) / "model"
+        (self.m / "sub").mkdir(parents=True)
+        (self.m / "config.json").write_text("{}")
+        (self.m / "model.safetensors").write_bytes(bytes(range(256)) * 64)
+        (self.m / "sub" / "x.bin").write_bytes(b"abc")
+
+    def test_utuh(self):
+        fp = model_guard.fingerprint(self.m)
+        self.assertEqual(len(fp["files"]), 3)
+        model_guard.verify(self.m, fp)
+
+    def test_satu_byte_berubah_ukuran_sama_ketahuan(self):
+        # Mutasi yang ditangkap: implementasi yang hanya membandingkan ukuran/mtime akan lolos di sini.
+        fp = model_guard.fingerprint(self.m)
+        p = self.m / "model.safetensors"
+        b = bytearray(p.read_bytes())
+        b[1000] ^= 1
+        st = p.stat()
+        p.write_bytes(bytes(b))
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.assertRaisesRegex(model_guard.ModelGuardError, "berubah: model.safetensors"):
+            model_guard.verify(self.m, fp)
+
+    def test_file_baru_dan_hilang(self):
+        fp = model_guard.fingerprint(self.m)
+        (self.m / "adapter.safetensors").write_bytes(b"x")
+        (self.m / "sub" / "x.bin").unlink()
+        d = model_guard.diff(fp, model_guard.fingerprint(self.m))
+        self.assertEqual(d, ["hilang: sub/x.bin", "baru: adapter.safetensors"])
+
+    def test_keluaran_di_dalam_model_ditolak_termasuk_symlink(self):
+        model_guard.assert_outside(self.m, Path(self.tmp.name) / "runs" / "a")
+        for bad in (self.m, self.m / "adapters", self.m / "sub" / "z"):
+            with self.subTest(str(bad)), self.assertRaises(model_guard.ModelGuardError):
+                model_guard.assert_outside(self.m, bad)
+        link = Path(self.tmp.name) / "tautan"
+        link.symlink_to(self.m)
+        with self.assertRaises(model_guard.ModelGuardError):
+            model_guard.assert_outside(self.m, link / "adapter")
+
+    def test_bukan_folder_model(self):
+        with self.assertRaises(model_guard.ModelGuardError):
+            model_guard.fingerprint(self.tmp.name)
+
+
+class TestJsonExtract(unittest.TestCase):
+    SIZES = {"train": 300, "valid": 20, "eval": 50}
+
+    def test_deterministik_dan_tanpa_kebocoran(self):
+        a, b = je.generate(7, self.SIZES), je.generate(7, self.SIZES)
+        self.assertEqual(a, b)
+        self.assertNotEqual(a["train"][:5], je.generate(8, self.SIZES)["train"][:5])
+        texts = [r["messages"][1]["content"] for sp in a.values() for r in sp]
+        self.assertEqual(len(texts), len(set(texts)))
+        self.assertEqual({k: len(v) for k, v in a.items()}, self.SIZES)
+
+    def test_target_selalu_skor_penuh(self):
+        for r in je.generate(3, self.SIZES)["eval"]:
+            self.assertEqual(je.score(r["messages"][2]["content"], r["answer"]),
+                             {"valid": True, "exact": True, "field_acc": 1.0})
+            self.assertEqual(je.reward(r["messages"][2]["content"], r["answer"]), 1.0)
+
+    def test_skor(self):
+        ans = {"name": "Bob", "item": "socks", "qty": 3, "city": "Oslo"}
+        cases = {
+            '  {"name":"Bob","item":"socks","qty":3,"city":"Oslo"}\n': (True, True, 1.0),
+            '{"name":"Bob","item":"socks","qty":"3","city":"Oslo"}': (True, False, 0.75),   # qty string
+            '{"name":"Bob","item":"socks","qty":true,"city":"Oslo"}': (True, False, 0.75),  # bool bukan int
+            '{"name":"Bob","item":"socks","qty":3,"city":"Oslo","x":1}': (True, False, 1.0),  # kunci lebih
+            'Sure! {"name":"Bob"}': (False, False, 0.0),                                    # bukan JSON murni
+            '["Bob"]': (False, False, 0.0),
+            '': (False, False, 0.0),
+        }
+        for text, (v, e, f) in cases.items():
+            with self.subTest(text):
+                self.assertEqual(je.score(text, ans), {"valid": v, "exact": e, "field_acc": f})
+        self.assertAlmostEqual(je.reward('{"name":"Bob"}', ans), 0.4)
+
+
+@unittest.skipUnless(HAVE_SERVE, "bihaba_serve tidak ditemukan (set BIHABA_SERVE_DIR)")
+class TestEval(unittest.TestCase):
+    def setUp(self):
+        self.tok = fake_tokenizer()
+        self.rows = je.generate(5, {"eval": 6})["eval"]
+
+    def test_jawaban_benar_skor_penuh_dan_prompt_dari_jalur_server(self):
+        seen = []
+
+        def gen(prompt_ids):
+            seen.append(prompt_ids)
+            r = self.rows[len(seen) - 1]
+            return self.tok.encode_raw(r["messages"][2]["content"]) + [self.tok.token_id("<|im_end|>")]
+        res = evaluate(self.rows, gen, self.tok, je.score)
+        self.assertEqual((res.n, res.valid, res.exact, res.field_acc), (6, 1.0, 1.0, 1.0))
+        for r, p in zip(self.rows, seen):
+            self.assertEqual(p, self.tok.format_chat_with_prefix(r["messages"][:-1])[0])
+            tail = self.tok.encode_raw("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            self.assertEqual(p[-len(tail):], tail)                      # diakhiri pembuka asisten + think kosong
+
+    def test_jawaban_salah(self):
+        res = evaluate(self.rows, lambda p: self.tok.encode_raw("Sure, here it is"), self.tok, je.score)
+        self.assertEqual((res.valid, res.exact), (0.0, 0.0))
+
+    def test_ujung_ke_ujung_dengan_engine_palsu(self):
+        tok = fake_tokenizer()
+        with EngineClient(FAKE) as e:
+            # engine palsu hanya menerima id < 1000: petakan prompt ke rentang itu
+            gen = engine_backend(e, max_tokens=8, seed=1)
+            res = evaluate(self.rows, lambda p: gen([t % 999 for t in p][:200]), tok, je.score)
+        self.assertEqual(res.n, 6)
+        self.assertEqual(res.gen_tokens, 48)
+        self.assertEqual(res.exact, 0.0)
+
+
+LOG = """Loading pretrained model
+Iter 1: Val loss 3.210, Val took 0.512s
+Iter 10: Train loss 2.900, Learning Rate 1.000e-04, It/sec 4.100, Tokens/sec 900.000, Trained Tokens 2200, Peak mem 1.100 GB
+Iter 20: Train loss 1.500, Learning Rate 1.000e-04, It/sec 5.000, Tokens/sec 1100.000, Trained Tokens 4400, Peak mem 1.300 GB
+Iter 30: Train loss 0.700, Learning Rate 1.000e-04, It/sec 5.100, Tokens/sec 1200.000, Trained Tokens 6600, Peak mem 1.250 GB
+Iter 30: Val loss 0.650, Val took 0.400s
+"""
+
+
+class TestBaseline(unittest.TestCase):
+    def test_parse_log(self):
+        m = baseline.parse_log(LOG)
+        self.assertTrue(m["ok"])
+        self.assertEqual(m["reports"], 3)
+        self.assertEqual(m["train_tok_per_s_median"], 1150.0)            # laporan pertama (pemanasan) dibuang
+        self.assertEqual(m["peak_mem_gb"], 1.3)
+        self.assertEqual((m["train_loss_first"], m["train_loss_last"]), (2.9, 0.7))
+        self.assertEqual((m["val_loss_first"], m["val_loss_last"]), (3.21, 0.65))
+        self.assertEqual(baseline.parse_log("Traceback ..."), {"ok": False})
+
+    def test_prepare_data_hanya_messages(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = Path(d) / "src", Path(d) / "dst"
+            src.mkdir()
+            sp = je.generate(1, {"train": 5, "valid": 2})
+            for k, rows in sp.items():
+                (src / f"{k}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(baseline.prepare_data(src, dst), {"train": 5, "valid": 2})
+            first = json.loads((dst / "train.jsonl").read_text().splitlines()[0])
+            self.assertEqual(list(first), ["messages"])
+
+    def test_perintah(self):
+        cmd = baseline.mlx_lm_command(model="/m", data=Path("/r/data"), adapter=Path("/r/adapter"), iters=50,
+                                      batch_size=4, lr=1e-4, num_layers=-1, seed=9, max_seq=512)
+        self.assertIn("--mask-prompt", cmd)
+        self.assertEqual(cmd[cmd.index("--adapter-path") + 1], "/r/adapter")
+        self.assertEqual(cmd[cmd.index("--seed") + 1], "9")
+
+
+class TestCliBuatData(unittest.TestCase):
+    def test_deterministik_lintas_run(self):
+        from bihaba_trainer.cli import main
+        with tempfile.TemporaryDirectory() as d:
+            metas = []
+            for sub in ("a", "b"):
+                out = Path(d) / sub
+                with open(os.devnull, "w") as dn:
+                    old, sys.stdout = sys.stdout, dn
+                    try:
+                        self.assertEqual(main(["buat-data", "--seed", "5", "--n-train", "50", "--n-valid", "5",
+                                               "--n-eval", "10", "--out", str(out)]), 0)
+                    finally:
+                        sys.stdout = old
+                metas.append(json.loads((out / "meta.json").read_text()))
+            self.assertEqual(metas[0], metas[1])
+            self.assertEqual(set(metas[0]), {"task", "seed", "sizes", "train_sha256", "valid_sha256", "eval_sha256"})
 
 
 if __name__ == "__main__":

@@ -5,8 +5,19 @@ Prinsipnya: **yang dilatih = yang dilayani**. Template chat dan tokenizer diambi
 yang menyajikan model. Rollout dan eval berjalan di engine bihaba yang sebenarnya. Unggul berarti angka
 (`bench/ambang.toml`), bukan klaim.
 
-Status: **0.1.0.dev1, kerangka**. Sudah ada: data → token identik dengan jalur server, manifest run, klien protokol
-engine, dan pengaman memori/GPU. Belum ada: loop latih, adapter di engine.
+Status: **0.1.0.dev2**. Sudah ada: data → token identik dengan jalur server, manifest run, klien protokol engine,
+pengaman memori/GPU, sidik jari model, tugas sintetis `json-extract`, eval (engine/mlx), dan baseline tahap 0
+(`mlx_lm.lora`). Belum ada: loop latih sendiri, adapter di engine.
+
+## Tahap 0 (model awal: MNN-Pocket-0.3B)
+
+```zsh
+M=$HOME/models/MNN-Pocket-0.3B-MLX-4bit
+.venv/bin/bihaba-train buat-data --seed 1234 --out data/json-extract
+.venv/bin/bihaba-train eval --model $M --data data/json-extract/eval.jsonl --backend engine --out runs/eval-dasar-engine
+.venv/bin/bihaba-train eval --model $M --data data/json-extract/eval.jsonl --backend mlx --out runs/eval-dasar-mlx
+.venv/bin/bihaba-train baseline --model $M --data data/json-extract        # menolak kalau GPU sibuk; --paksa = uji kebenaran saja
+```
 
 ## Pasang (Mac)
 
@@ -27,6 +38,10 @@ cd ~/bihaba-trainer && make venv && make test && make cek
 | `bihaba_trainer/rollout/` | klien daemon NDJSON; field baru wajib diiklankan engine (`require`) |
 | `bihaba_trainer/guard.py` | menolak mulai kalau memori kurang, GPU sibuk, atau ada proses bihaba lain |
 | `bihaba_trainer/manifest.py` | seed, hash data-token, config, commit kode, versi paket |
+| `bihaba_trainer/model_guard.py` | sha256 semua file model sebelum/sesudah run; keluaran di dalam folder model ditolak |
+| `bihaba_trainer/tasks/json_extract.py` | data sintetis dari seed + skor ketat (JSON murni, tipe dicek) |
+| `bihaba_trainer/eval/` | eval greedy, prompt dari jalur server, backend engine atau mlx-lm (+adapter) |
+| `bihaba_trainer/baseline.py` | tahap 0: `mlx_lm.lora`, metrik + manifest + verifikasi model utuh |
 | `bench/ambang.toml` | ambang "unggul", ditulis sebelum diukur |
 | `tests/` | tes offline + engine palsu yang meniru protokol v15 |
 

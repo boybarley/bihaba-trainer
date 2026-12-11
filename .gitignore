@@ -4,3 +4,4 @@ __pycache__/
 runs/
 uv.lock.bak
 .DS_Store
+data/
