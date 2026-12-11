@@ -458,12 +458,56 @@ Iter 30: Val loss 0.650, Val took 0.400s
 """
 
 
+# Potongan log ASLI mlx-lm 0.32.2 dari Mac (2026-12-11), termasuk karakter kotak dan panah.
+LOG_TABEL = """Loading pretrained model
+Training
+╭─ mlx_lm.lora ──────────────────────────────────────╮
+│    batch · iters   8 · 300                          │
+╰────────────────────────────────────────────────────╯
+Trainable parameters: 1.183% (3.584M/302.831M)
+  iter   train_loss     tok/s     tokens
+     1    val 1.109    2.37s
+    10    0.508 ▼      328      2.6k
+    20    0.023 ▼      553      5.1k
+    30    0.004 ▼      554      7.7k
+    40    0.055 ▲      555     10.2k
+   290    0.000 ▼      530     74.3k
+   300    val 0.000    2.19s
+   300    0.000 ▼      533     76.8k
+  save  0000300_adapters.safetensors
+train ██████████████████████████████ 100% ·   300/300
+BIHABA_PEAK_GB=1.234
+"""
+
+
 class TestBaseline(unittest.TestCase):
+    def test_parse_log_tabel_032(self):
+        m = baseline.parse_log(LOG_TABEL)
+        self.assertTrue(m["ok"])
+        self.assertEqual(m["reports"], 6)
+        self.assertEqual(m["iters_last"], 300)
+        self.assertEqual(m["mlxlm_tok_per_s_median"], 553.0)            # median dari 530,533,553,554,555
+        self.assertEqual(m["mlxlm_trained_tokens"], 76800.0)
+        self.assertEqual((m["train_loss_first"], m["train_loss_last"]), (0.508, 0.0))
+        self.assertEqual((m["val_loss_first"], m["val_loss_last"]), (1.109, 0.0))
+        self.assertEqual(m["peak_mem_gb"], 1.234)
+
+    def test_peak_wrapper(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "modsasaran.py").write_text("import sys\nprint('argv', sys.argv[1:])\nsys.exit(3)\n")
+            env = dict(os.environ, PYTHONPATH=f"{d}{os.pathsep}{ROOT}")
+            r = subprocess.run([sys.executable, "-m", "bihaba_trainer._peak", "modsasaran", "--a", "1"],
+                               capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 3)                                 # kode keluar modul sasaran diteruskan
+        self.assertIn("argv ['--a', '1']", r.stdout)
+        self.assertRegex(r.stdout, r"BIHABA_PEAK_GB(_ERROR)?=")          # tanpa mlx: error dilaporkan, bukan crash
+
     def test_parse_log(self):
         m = baseline.parse_log(LOG)
         self.assertTrue(m["ok"])
         self.assertEqual(m["reports"], 3)
-        self.assertEqual(m["train_tok_per_s_median"], 1150.0)            # laporan pertama (pemanasan) dibuang
+        self.assertEqual(m["mlxlm_tok_per_s_median"], 1150.0)            # laporan pertama (pemanasan) dibuang
         self.assertEqual(m["peak_mem_gb"], 1.3)
         self.assertEqual((m["train_loss_first"], m["train_loss_last"]), (2.9, 0.7))
         self.assertEqual((m["val_loss_first"], m["val_loss_last"]), (3.21, 0.65))
@@ -486,6 +530,27 @@ class TestBaseline(unittest.TestCase):
         self.assertIn("--mask-prompt", cmd)
         self.assertEqual(cmd[cmd.index("--adapter-path") + 1], "/r/adapter")
         self.assertEqual(cmd[cmd.index("--seed") + 1], "9")
+
+
+@unittest.skipUnless(HAVE_SERVE, "bihaba_serve tidak ditemukan (set BIHABA_SERVE_DIR)")
+class TestCliEvalPengaman(unittest.TestCase):
+    def _run(self, args):
+        from bihaba_trainer.cli import main
+        buf = __import__("io").StringIO()
+        old, sys.stdout = sys.stdout, buf
+        try:
+            return main(args), buf.getvalue()
+        finally:
+            sys.stdout = old
+
+    def test_adapter_tidak_ada_dan_out_di_luar(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = self._run(["eval", "--model", d, "--data", "x.jsonl", "--backend", "mlx", "--adapter", "/adapter"])
+            self.assertEqual(rc, 1)
+            self.assertIn("adapter tidak ditemukan", out)
+            rc, out = self._run(["eval", "--model", d, "--data", "x.jsonl", "--out", "/eval"])
+            self.assertEqual(rc, 1)
+            self.assertIn("di luar folder kerja", out)
 
 
 class TestCliBuatData(unittest.TestCase):

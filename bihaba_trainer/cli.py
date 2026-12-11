@@ -149,6 +149,21 @@ def cmd_eval(a) -> int:
     from .manifest import write_json_atomic  # noqa: PLC0415
     from .rollout import EngineClient  # noqa: PLC0415
     from .tasks import TASKS  # noqa: PLC0415
+    adapter_sha = None
+    if a.adapter:
+        af = Path(a.adapter) / "adapters.safetensors"
+        if not af.is_file():
+            print(f"GAGAL: adapter tidak ditemukan: {af}")
+            return 1
+        from .manifest import sha256_file  # noqa: PLC0415
+        adapter_sha = sha256_file(af)
+    if a.out:
+        out = Path(a.out).resolve()
+        cwd = Path.cwd().resolve()
+        if not (out == cwd or cwd in out.parents):
+            print(f"GAGAL: --out {out} berada di luar folder kerja {cwd}")
+            return 1
+        model_guard.assert_outside(a.model, out)
     tok = _tokenizer(a.model)
     if tok is None:
         return 1
@@ -163,11 +178,15 @@ def cmd_eval(a) -> int:
     else:
         res = evaluate(rows, mlx_backend(a.model, max_tokens=a.max_tokens, eos_ids=tok.eos_ids, adapter=a.adapter),
                        tok, scorer)
-    summ = {"backend": a.backend, "model": str(Path(a.model).expanduser()), "adapter": a.adapter, "data": a.data,
-            "seed": a.seed, **res.summary()}
+    peak = None
+    if a.backend == "mlx":
+        import mlx.core as mx  # noqa: PLC0415
+        fn = getattr(mx, "get_peak_memory", None) or mx.metal.get_peak_memory
+        peak = round(fn() / 1024 ** 3, 3)
+    summ = {"backend": a.backend, "model": str(Path(a.model).expanduser()), "adapter": a.adapter,
+            "adapter_sha256": adapter_sha, "data": a.data, "seed": a.seed, "peak_mem_gb": peak, **res.summary()}
     print(json.dumps(summ, indent=1))
     if a.out:
-        model_guard.assert_outside(a.model, a.out)
         write_json_atomic(Path(a.out) / "summary.json", summ)
         with open(Path(a.out) / "rows.jsonl", "w", encoding="utf-8") as f:
             for r in res.rows:

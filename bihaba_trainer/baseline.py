@@ -17,23 +17,43 @@ from pathlib import Path
 from . import guard, model_guard, serve_link
 from .manifest import build_manifest, write_json_atomic
 
-RX_TRAIN = re.compile(r"Iter (\d+): Train loss ([\d.]+).*?Tokens/sec ([\d.]+).*?Peak mem ([\d.]+) GB")
-RX_VAL = re.compile(r"Iter (\d+): Val loss ([\d.]+)")
+# Format lama mlx-lm: "Iter 10: Train loss 2.9, ..., Tokens/sec 900.0, ..., Peak mem 1.1 GB"
+RX_TRAIN_OLD = re.compile(r"Iter (\d+): Train loss ([\d.]+).*?Tokens/sec ([\d.]+).*?Peak mem ([\d.]+) GB")
+RX_VAL_OLD = re.compile(r"Iter (\d+): Val loss ([\d.]+)")
+# Format tabel mlx-lm 0.32: "    10    0.508 ▼      328      2.6k"  dan  "   300    val 0.000    2.19s"
+RX_TRAIN_TBL = re.compile(r"^\s*(\d+)\s+([\d.]+)\s*[▲▼]?\s+([\d.]+)\s+([\d.]+)(k|M)?\s*$", re.M)
+RX_VAL_TBL = re.compile(r"^\s*(\d+)\s+val\s+([\d.]+)\s+[\d.]+s\s*$", re.M)
+RX_PEAK = re.compile(r"^BIHABA_PEAK_GB=([\d.]+)\s*$", re.M)
+SCALE = {None: 1, "": 1, "k": 1e3, "M": 1e6}
 
 
 def parse_log(text: str) -> dict:
-    tr = [(int(i), float(loss), float(tps), float(mem)) for i, loss, tps, mem in RX_TRAIN.findall(text)]
-    va = [(int(i), float(loss)) for i, loss in RX_VAL.findall(text)]
+    """Baca log mlx_lm.lora (format lama atau tabel 0.32). Catatan: `tok/s` mlx-lm dengan --mask-prompt tampaknya
+    hanya menghitung token target (dugaan dari aritmetika total token), jadi metrik utama adu kecepatan adalah
+    sampel/detik yang dihitung sendiri, bukan angka ini."""
+    tr = [(int(i), float(loss), float(tps), None) for i, loss, tps, mem in RX_TRAIN_OLD.findall(text)]
+    tr_mem = [float(mem) for *_, mem in RX_TRAIN_OLD.findall(text)]
+    va = [(int(i), float(loss)) for i, loss in RX_VAL_OLD.findall(text)]
+    trained = None
+    if not tr:
+        rows = RX_TRAIN_TBL.findall(text)
+        tr = [(int(i), float(loss), float(tps), None) for i, loss, tps, _, _ in rows]
+        if rows:
+            trained = float(rows[-1][3]) * SCALE[rows[-1][4] or None]
+        va = [(int(i), float(loss)) for i, loss in RX_VAL_TBL.findall(text)]
     if not tr:
         return {"ok": False}
     tps = [t[2] for t in tr[1:]] or [tr[0][2]]
+    peak = [float(x) for x in RX_PEAK.findall(text)]
     return {
         "ok": True,
         "reports": len(tr),
-        "train_tok_per_s_median": statistics.median(tps),
-        "train_tok_per_s_min": min(tps),
-        "train_tok_per_s_max": max(tps),
-        "peak_mem_gb": max(t[3] for t in tr),
+        "iters_last": tr[-1][0],
+        "mlxlm_tok_per_s_median": statistics.median(tps),
+        "mlxlm_tok_per_s_min": min(tps),
+        "mlxlm_tok_per_s_max": max(tps),
+        "mlxlm_trained_tokens": trained,
+        "peak_mem_gb": max(peak) if peak else (max(tr_mem) if tr_mem else None),
         "train_loss_first": tr[0][1],
         "train_loss_last": tr[-1][1],
         "val_loss_first": va[0][1] if va else None,
@@ -58,7 +78,8 @@ def prepare_data(src_dir: Path, dst_dir: Path) -> dict:
 
 def mlx_lm_command(*, model: str, data: Path, adapter: Path, iters: int, batch_size: int, lr: float,
                    num_layers: int, seed: int, max_seq: int) -> list[str]:
-    return [sys.executable, "-m", "mlx_lm.lora", "--model", model, "--train", "--data", str(data),
+    # Dibungkus _peak: mlx-lm 0.32 tidak lagi mencetak puncak memori, jadi diukur sendiri (mx.get_peak_memory).
+    return [sys.executable, "-m", "bihaba_trainer._peak", "mlx_lm.lora", "--model", model, "--train", "--data", str(data),
             "--fine-tune-type", "lora", "--iters", str(iters), "--batch-size", str(batch_size),
             "--learning-rate", str(lr), "--num-layers", str(num_layers), "--mask-prompt", "--seed", str(seed),
             "--max-seq-length", str(max_seq), "--adapter-path", str(adapter), "--steps-per-report", "10",
@@ -96,7 +117,8 @@ def run(*, model: str, data_dir: str, runs_dir: str, iters: int, batch_size: int
     wall = time.perf_counter() - t0
     model_guard.verify(model_p, fp)
     print("model asli: UTUH (sha256 sama dengan sebelum run)")
-    metrics = {"returncode": rc, "wall_s": round(wall, 1), "sah": sah, "status_awal": vars(st), **parse_log("".join(lines))}
+    metrics = {"returncode": rc, "wall_s": round(wall, 1), "sah": sah, "status_awal": vars(st),
+               "samples_per_s_wall": round(iters * batch_size / wall, 2), **parse_log("".join(lines))}
     cfg = {"tool": "mlx_lm.lora", "model": str(model_p), "data_dir": str(Path(data_dir).resolve()), "iters": iters,
            "batch_size": batch_size, "lr": lr, "num_layers": num_layers, "max_seq": max_seq, "mask_prompt": True,
            "lora": "default mlx-lm (rank 8, scale 20, dropout 0)", "counts": counts}
@@ -107,7 +129,8 @@ def run(*, model: str, data_dir: str, runs_dir: str, iters: int, batch_size: int
                          extra={"model_fingerprint": fp, "metrics": metrics, "command": cmd})
     write_json_atomic(run_dir / "manifest.json", man)
     write_json_atomic(run_dir / "metrics.json", metrics)
-    print(json.dumps({k: metrics.get(k) for k in ("returncode", "sah", "wall_s", "train_tok_per_s_median",
+    print(json.dumps({k: metrics.get(k) for k in ("returncode", "sah", "wall_s", "samples_per_s_wall",
+                                                   "mlxlm_tok_per_s_median",
                                                    "peak_mem_gb", "train_loss_first", "train_loss_last",
                                                    "val_loss_last")}, indent=1))
     print("run:", run_dir)

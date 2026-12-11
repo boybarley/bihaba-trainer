@@ -5,6 +5,16 @@
 # Pola adu: ronde berselang-seling, urutan dibalik tiap ronde, jeda pendingin, median + rentang min–max
 # (sama dengan bihaba-serve/scripts/banding_mlx.py). Run dengan beban GPU lain > 15% dinyatakan TIDAK SAH.
 
+# ── Definisi metrik (ditambahkan 2026-12-11 setelah baseline pertama) ──
+# Kolom `tok/s` mlx-lm dengan --mask-prompt tampaknya hanya menghitung token target (76,8k token / 2400 sampel
+# = 32 token/sampel, padahal satu sampel ±110 token). Karena itu kecepatan latih dibandingkan dengan
+# SAMPEL/DETIK waktu dinding yang dihitung trainer sendiri untuk kedua sisi, bukan angka tok/s laporan alat.
+# Puncak memori diukur sendiri lewat mx.get_peak_memory (mlx-lm 0.32 tidak mencetaknya lagi).
+#
+# Baseline terukur (MNN-Pocket-0.3B 4-bit, json-extract seed 1234, 300 iter × batch 8, lr 1e-4, rank 8,
+# semua lapis, GPU kosong = sah): 15,7 sampel/s dinding; ±553 tok/s versi mlx-lm; eval 200 baris
+# exact 100%. Tugas json-extract v1 JENUH → dipakai untuk kecepatan & konsistensi, bukan adu kualitas.
+
 [grpo]
 # Taruhan utama: rollout di engine bihaba. Eval setara = selisih skor eval ≤ 1 poin.
 detik_per_langkah_rasio_min = 1.6     # baseline / kita
@@ -19,6 +29,17 @@ eval_selisih_maks_poin = 1.0
 puncak_rasio_maks = 1.10              # kita / baseline
 
 [konsistensi]
-# Selisih logprob MLX (saat latih) vs engine (saat sajikan) pada token yang sama, adapter sama.
-# Ambang ditetapkan setelah tahap 1 mengukur derau numerik jalur TANPA adapter (lantai alaminya).
+# Lantai derau TERUKUR jalur tanpa adapter (engine vs mlx-lm, MNN 0.3B 4-bit, 200 baris greedy):
+#   exact 32,0% vs 32,5% (Δ 0,5 poin), field_acc 71,63% vs 71,88% (Δ 0,25 poin), token 7404 vs 7411.
+# Ambang tahap 1 (adapter yang SAMA dijalankan di engine dan di mlx-lm), ditetapkan sebelum kode engine ditulis:
+eval_exact_selisih_maks_poin = 2.0
+eval_field_acc_selisih_maks_poin = 1.0
+# Selisih logprob per token (mode score) menyusul di tahap 2.
 logprob_selisih_maks = "belum ditetapkan"
+
+[adapter_engine]
+# Tahap 1, ditetapkan sebelum kode engine ditulis.
+# Adapter MATI: uji_semua identik bit di semua kelas, kecepatan tidak turun (dalam derau ±2%).
+# Adapter HIDUP (rank 8, semua linear, MNN 0.3B): overhead dibanding tanpa adapter, GPU kosong.
+overhead_decode_maks_persen = 15
+overhead_prefill_maks_persen = 10
